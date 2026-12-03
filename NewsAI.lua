@@ -1,5 +1,5 @@
 script_name("NewsAI")
-script_author("NewsAI")
+script_author("pronibgr")
 script_version("1.1.1")
 
 -- Отключаем JIT-компилятор LuaJIT 2.1.0-beta3 для предотвращения крашей кучи (dlmalloc 0x6008) с FFI/mimgui
@@ -77,7 +77,7 @@ if not (ok_cfg and ok_http and ok_ui and cfg and http and ui) then
         local mod_dir = getWorkingDirectory() .. "\\NewsAI"
         if not doesDirectoryExist(mod_dir) then createDirectory(mod_dir) end
 
-        sampAddChatMessage(cp1251("{3B82F6}[NewsAI]{FFFFFF} Первый запуск: скачиваю модули скрипта с GitHub..."), 0x3B82F6)
+        sampAddChatMessage(cp1251("{3B82F6}[NewsAI]{FFFFFF} Модули не обнаружены! Скачиваю с GitHub..."), 0x3B82F6)
         local dlstatus = require('moonloader').download_status
         local all_ok = true
         local total = #REQUIRED_MODULES
@@ -1398,7 +1398,7 @@ imgui.OnFrame(
             ui.draw_snow(imgui.GetWindowPos(), imgui.GetWindowSize(), dt, config.snow_anim)
 
             -- Кастомная верхняя панель вкладок с плавно скользящей нижней полоской
-            state.main_tab = ui.tab_bar("main_tabs", { "Editor", "Cache", "Stats", "Visuals", "Settings", "Learn" }, state.main_tab)
+            state.main_tab = ui.tab_bar("main_tabs", { "Editor", "Cache", "Stats", "Visuals", "Settings", "Learn", "Info" }, state.main_tab)
             imgui.SameLine(imgui.GetWindowWidth() - 95)
             imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), "[F3] Menu")
             imgui.Separator()
@@ -2160,6 +2160,44 @@ imgui.OnFrame(
                     end
                     if del_idx then table.remove(config.learn_log, del_idx); cfg.save() end
                 end
+                imgui.EndChild()
+
+            -- ================================================================
+            -- ВКЛАДКА 7: INFO
+            -- ================================================================
+            elseif state.main_tab == 7 then
+                imgui.BeginChild("##InfoBox", imgui.ImVec2(-1, 0), true)
+                imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8"NewsAI v1.1.1")
+                imgui.TextDisabled(u8"Умный помощник редактора СМИ (Arizona RP) на базе Google Gemini AI")
+                imgui.Spacing()
+                imgui.Separator()
+                imgui.Spacing()
+
+                imgui.Text(u8"Разработчик:");        imgui.SameLine(180); imgui.TextColored(imgui.ImVec4(0.25, 0.88, 0.50, 1.0), "pronibgr")
+                imgui.Text(u8"Исходный код:");       imgui.SameLine(180); imgui.TextUnformatted(u8"Открытый (Open Source)")
+                imgui.Text(u8"Репозиторий:");        imgui.SameLine(180); imgui.TextColored(imgui.ImVec4(0.55, 0.78, 1.0, 1.0), "github.com/pronibgr/news-ai")
+                imgui.Text(u8"Команды:");            imgui.SameLine(180); imgui.TextUnformatted("/smi  |  F3")
+
+                imgui.Spacing()
+                if ui.button("info_open_gh", imgui.ImVec2(190, 32), u8"Открыть GitHub", {
+                    bg = { ar, ag, ab, 0.90 }
+                }) then
+                    open_url_async("https://github.com/pronibgr/news-ai")
+                end
+                imgui.SameLine()
+                if ui.button("info_open_key", imgui.ImVec2(195, 32), u8"Получить API ключ") then
+                    open_url_async("https://aistudio.google.com/apikey")
+                end
+
+                imgui.Spacing()
+                imgui.Separator()
+                imgui.Spacing()
+                imgui.TextDisabled(u8"ВОЗМОЖНОСТИ")
+                imgui.BulletText(u8"Автоловля объявлений (пикап ALT и /newsredak) с пропуском занятых")
+                imgui.BulletText(u8"Редакция по правилам ПРО через Google Gemini AI + локальный кэш")
+                imgui.BulletText(u8"Автообучение на ваших правках и передача примеров в нейросеть")
+                imgui.BulletText(u8"Встроенная поддержка SOCKS5 и HTTP прокси")
+                imgui.BulletText(u8"Dynamic Island, редактор HUD и статистика доходов за 3 дня")
                 imgui.EndChild()
             end
         end
