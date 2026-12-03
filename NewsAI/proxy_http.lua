@@ -1,5 +1,3 @@
--- Non-blocking HTTP/HTTPS client with SOCKS5 & HTTP proxy via Windows curl.exe (CREATE_NO_WINDOW)
--- Zero LuaSocket / LuaSec / effil calls inside lua51.dll -> immune to lua51.dll crashes
 local ffi = require("ffi")
 local has_dkjson, dkjson = pcall(require, "dkjson")
 

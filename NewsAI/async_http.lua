@@ -1,5 +1,3 @@
--- Неблокирующий HTTP/HTTPS клиент БЕЗ effil (устраняет краши lua51.dll 0xC0000005)
--- На Windows использует curl.exe (CreateProcessA), на Wine / fallback — однопоточный неблокирующий LuaSocket + LuaSec в M.tick()
 local has_dkjson, dkjson = pcall(require, 'dkjson')
 local has_socket, socket = pcall(require, 'socket')
 local has_url, url_mod = pcall(require, 'socket.url')
@@ -340,7 +338,6 @@ function M.request(method, url, json_body, on_complete, extra_headers)
         return
     end
 
-    -- На Windows 10/11 используем системный curl.exe — 0 вызовов в lua51.dll / ssl.dll
     local has_win_curl = (type(doesFileExist) == "function") and doesFileExist("C:\\Windows\\System32\\curl.exe")
     if has_win_curl then
         local ok_ph, ph = pcall(require, 'NewsAI.proxy_http')
@@ -351,7 +348,6 @@ function M.request(method, url, json_body, on_complete, extra_headers)
         end
     end
 
-    -- Однопоточный неблокирующий LuaSocket + LuaSec (без effil!) для Wine / сред без curl.exe
     if not (has_socket and socket and has_url and url_mod) then
         if on_complete then pcall(on_complete, false, 0, nil, "socket_unavailable") end
         return

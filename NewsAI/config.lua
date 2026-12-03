@@ -30,7 +30,6 @@ M.OPENAI_MODELS = {
     "deepseek-chat"
 }
 
--- Актуальный список моделей с токена (плюс динамическое обновление из API)
 M.MODEL_LIST = {
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
@@ -138,8 +137,8 @@ M.DEFAULT_PRO_PROMPT = [[Ты — редактор СМИ (CNN) на Arizona RP 
 local function default_settings()
     return {
         api_key = "",
-        ai_api_type = "gemini",   -- "gemini" или "openai"
-        openai_url_mode = "default", -- "default" или "custom"
+        ai_api_type = "gemini",
+        openai_url_mode = "default",
         openai_custom_url = "",
         openai_api_key = "",
         openai_model = "gpt-4o-mini",
@@ -151,11 +150,11 @@ local function default_settings()
         ai_temp_offset = 0.0,
         system_prompt = M.DEFAULT_PRO_PROMPT,
         auto_catch = true,
-        catch_mode = "pickup",   -- "pickup" (на пикапе ALT) или "newsredak" (/newsredak)
-        auto_poll = true,        -- Автоматически нажимать ALT / отправлять /newsredak
-        auto_poll_interval = 700,-- Интервал авто-нажатия (мс)
-        work_in_background = true,-- Работа в свернутом режиме (Анти-АФК)
-        catch_vip = true,        -- Редактировать VIP объявления
+        catch_mode = "pickup",
+        auto_poll = true,
+        auto_poll_interval = 700,
+        work_in_background = true,
+        catch_vip = true,
         confirm_edit = true,
         auto_publish = true,
         auto_publish_delay = 3.0,
@@ -164,10 +163,10 @@ local function default_settings()
         show_hud = false,
         island_always_show = true,
         island_show_profit = true,
-        island_display_mode = "profit", -- "profit", "per_hour", "ads", "off"
+        island_display_mode = "profit",
         island_scale = 1.0,
         track_bank_chat = true,
-        ui_style = "Default", -- "Default" или "Apple"
+        ui_style = "Default",
         accent = "Blue",
         notify_publish = true,
         notify_reject = true,
@@ -175,7 +174,7 @@ local function default_settings()
         notify_error = true,
         notify_timing = true,
         anti_admin_enabled = false,
-        anti_admin_mode = "quit", -- "quit" (/q), "crash" (краш), "disconnect" (выход без перезахода)
+        anti_admin_mode = "quit",
         anti_admin_delay_ms = 150
     }
 end

@@ -2,14 +2,13 @@ script_name("NewsAI")
 script_author("pronibgr")
 script_version("1.2.0")
 
--- Отключаем JIT-компилятор LuaJIT 2.1.0-beta3 для предотвращения крашей кучи (dlmalloc 0x6008) с FFI/mimgui
 if jit and jit.off then
     pcall(jit.off)
     pcall(jit.flush)
 end
 
 local sampev = require 'lib.samp.events'
--- Полифилл для старого bitstream_io.lua, если в events.lua используются uint8/uint16/uint32
+
 local ok_bsio, bsio = pcall(require, 'lib.samp.events.bitstream_io')
 if ok_bsio and bsio then
     if not bsio.uint8 then
@@ -176,8 +175,8 @@ for i = 0, 23 do session.hour_income[i] = 0 end
 
 local state = {
     main_open = imgui.new.bool(false),
-    main_tab = 1,          -- 1: Workspace, 2: Cache, 3: Analytics, 4: Style, 5: Config, 6: Training, 7: About
-    settings_tab = 1,      -- 1: Общее, 2: Таймеры, 3: Оповещения, 4: AI
+    main_tab = 1,
+    settings_tab = 1,
     ad_popup_open = imgui.new.bool(false),
     active_ad = false,
     dialog_id = 0,
@@ -209,7 +208,6 @@ local state = {
     api_warn_msg = nil
 }
 
--- Плавные анимации окна и Островка
 local anim = {
     main_alpha = 0.0,
     main_scale = 0.96,
@@ -221,8 +219,8 @@ local anim = {
     island_w = 245.0,
     island_h = 34.0,
     island_round = 17.0,
-    loading_fade = 0.0,   -- 1 -> видна полоса "Обработка объявления...", 0 -> скрыта
-    result_fade = 0.0,    -- 1 -> виден блок результата и кнопки
+    loading_fade = 0.0,
+    result_fade = 0.0,
     pulse_glow = 0.5,
     pulse_dir = 1,
     min_bars = {},
@@ -233,7 +231,6 @@ local anim = {
 for i = 1, 60 do anim.min_bars[i] = 0.0 end
 for i = 1, 24 do anim.hour_pts[i] = 0.0 end
 
--- Буферы ввода mimgui
 local ad_input_buf = imgui.new.char[512]("")
 local api_key_buf = imgui.new.char[256](config.api_key or "")
 local openai_key_buf = imgui.new.char[256](config.openai_api_key or "")
@@ -259,9 +256,6 @@ local function safe_str_copy(buf, max_size, str)
 end
 safe_str_copy(prompt_buf, 32768, config.system_prompt or cfg.DEFAULT_PRO_PROMPT)
 
--- ============================================================================
--- УТИЛИТЫ, ФОРМАТИРОВАНИЕ И РЕАЛЬНЫЙ ТРЕКЕР ПРИБЫЛИ (SALARY)
--- ============================================================================
 local function notify_chat(enabled, color, fmt, ...)
     if not enabled then return end
     local msg = string.format(fmt, ...)
@@ -370,7 +364,6 @@ local function update_money_tracker()
     local cur = get_current_cash()
     if type(cur) ~= "number" then return end
 
-    -- Ждем 2.5 секунды после спавна, чтобы стартовый баланс аккаунта не попал в прибыль
     if not session.money_init then
         session.money_init = true
         session.prev_money = cur
@@ -414,9 +407,6 @@ local function parse_money_from_text(str)
     return tonumber(digits) or 0
 end
 
--- ============================================================================
--- РАБОТА В СВЕРНУТОМ РЕЖИМЕ (ANTI-AFK ДЛЯ GTA SA 1.0 US)
--- ============================================================================
 local bg_orig_bytes = nil
 
 local function set_work_in_background(enable)
@@ -460,7 +450,7 @@ end
 local function load_config()
     cfg.load()
     config = cfg.data
-    -- Нормализуем старые ключи кэша в нижний регистр (кириллица) без дублей
+
     if type(config.cache) == "table" then
         local normalized = {}
         local changed = false
@@ -493,9 +483,6 @@ local function load_config()
     set_work_in_background(config.work_in_background)
 end
 
--- ============================================================================
--- ПОСТ-ОБРАБОТКА ОТВЕТА ИИ И ПОДДЕРЖКА GEMINI + OPENAI API
--- ============================================================================
 local function get_active_model_name()
     if (config.ai_api_type or "gemini") == "openai" then
         local m = (config.openai_model or ""):match("^%s*(.-)%s*$")
@@ -689,7 +676,6 @@ local function build_openai_payload(raw_text, model_name)
     )
 end
 
--- Асинхронный запрос к Gemini с авто-переключением на резервную модель при 429/503
 local function request_gemini_async(raw_text, model_name, allow_retry, on_done)
     local key = (config.api_key or ""):match("^%s*(.-)%s*$")
     model_name = tostring(model_name or "gemini-3.5-flash"):match("^%s*(.-)%s*$")
@@ -726,7 +712,6 @@ local function request_gemini_async(raw_text, model_name, allow_retry, on_done)
     end)
 end
 
--- Асинхронный запрос к OpenAI / совместимым API (ChatGPT, DeepSeek, Groq, OpenRouter, локальные и т.д.)
 local function request_openai_async(raw_text, on_done)
     local model_name = get_active_model_name()
     local url = resolve_openai_chat_url()
@@ -766,7 +751,6 @@ local function request_ai_async(raw_text, on_done)
     end
 end
 
--- Обновление списка моделей прямо с API-ключа пользователя (Gemini или OpenAI)
 local function fetch_models_from_token()
     if state.models_loading then return end
     if (config.ai_api_type or "gemini") == "openai" then
@@ -837,9 +821,6 @@ local function fetch_models_from_token()
     end)
 end
 
--- ============================================================================
--- ОТПРАВКА / ОТКЛОНЕНИЕ И АВТО-ОБУЧЕНИЕ
--- ============================================================================
 local function record_learn_and_cache(raw_text, ai_text, final_text)
     local norm = normalize_key(raw_text)
     if norm == "" then return end
@@ -908,9 +889,6 @@ local function publish_or_reject_ad(force_reject_reason)
     finish_ad_dialog()
 end
 
--- ============================================================================
--- ЗАПУСК РЕДАКТИРОВАНИЯ ПОЙМАННОГО ОБЪЯВЛЕНИЯ (АСИНХРОННО)
--- ============================================================================
 local function start_ai_edit(raw_text, bypass_cache)
     state.edit_req_id = (state.edit_req_id or 0) + 1
     local my_req_id = state.edit_req_id
@@ -927,7 +905,6 @@ local function start_ai_edit(raw_text, bypass_cache)
     anim.result_fade = 0.0
     imgui.StrCopy(ad_input_buf, "")
 
-    -- Окно появляется СРАЗУ при поимке объявления
     if config.confirm_edit then
         state.ad_popup_open[0] = true
     end
@@ -966,7 +943,7 @@ local function start_ai_edit(raw_text, bypass_cache)
             state.ad_status = is_reject_text(res_text) and "Рекомендован отказ ПРО" or "Готово к отправке"
             state.api_warn_msg = nil
         else
-            -- При ошибке API объявление не редактируем и не отправляем
+
             state.ai_worker_state = "ошибка API (" .. tostring(code) .. ")"
             finish_ad_dialog()
 
@@ -1017,16 +994,12 @@ local function run_ai_test(raw_text)
     end)
 end
 
--- ============================================================================
--- АНТИ-АДМИН РЕЖИМ (УМНЫЙ ДЕТЕКТ ЧАТА И ДИАЛОГОВ ПРОВЕРКИ)
--- ============================================================================
 local function is_admin_check_message(raw_text, is_dialog)
     if not raw_text or raw_text == "" then return false end
     local clean = raw_text:gsub("{%x%x%x%x%x%x}", "")
     local lower = utf8_lower(clean):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
     if lower == "" then return false end
 
-    -- В чате отсекаем объявления и обычные рации/фракционные чаты, чтобы не было ложных срабатываний
     if not is_dialog then
         local no_ts = lower:gsub("^%[%d%d:%d%d:%d%d%]%s*", "")
         if no_ts:find("^%[объявлен") or no_ts:find("^объявлен")
@@ -1064,7 +1037,6 @@ local function is_admin_check_message(raw_text, is_dialog)
         return true
     end
 
-    -- Для диалогового окна проверки достаточно четкого вопроса проверки или фразы админ-проверки
     if is_dialog and (
         lower:find("вы тут%?") or
         lower:find("вы здесь%?") or
@@ -1082,7 +1054,6 @@ local function trigger_anti_admin(source_label, detected_text)
     if not config.anti_admin_enabled or state.anti_admin_triggered then return end
     state.anti_admin_triggered = true
 
-    -- Немедленно глушим автоловлю и окна редакции
     state.auto_pub_active = false
     state.auto_pub_paused = false
     state.active_ad = false
@@ -1097,8 +1068,7 @@ local function trigger_anti_admin(source_label, detected_text)
         if delay_ms > 0 then wait(delay_ms) end
 
         if mode == "crash" then
-            -- Намеренный жесткий краш процесса без отправки ID_DISCONNECTION_NOTIFICATION -> обрыв по Timeout/Crash
-            -- (TerminateProcess обходит SEH-перехватчик SAMPFUNCS Warning(s007))
+
             if has_k32 and k32 then
                 pcall(function()
                     k32.TerminateProcess(k32.GetCurrentProcess(), 0xC0000005)
@@ -1106,12 +1076,12 @@ local function trigger_anti_admin(source_label, detected_text)
             end
             os.exit(1)
         elseif mode == "disconnect" then
-            -- Отключение от сервера без закрытия игры и без перезахода
+
             notify_chat(true, 0xEF4444, "[NewsAI] Анти-Админ: отключение от сервера!")
             pcall(sampDisconnectWithReason, 0)
             pcall(sampSetGamestate, 5)
         else
-            -- Простой выход (/q)
+
             local ok_q = pcall(sampProcessChatInput, "/q")
             wait(350)
             if not ok_q or isSampAvailable() then
@@ -1122,15 +1092,11 @@ local function trigger_anti_admin(source_label, detected_text)
     end)
 end
 
--- ============================================================================
--- ПЕРЕХВАТ ДИАЛОГОВ ARIZONA RP
--- ============================================================================
 function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
     if not config.script_enabled then return end
     title = encoding.UTF8(title or "")
     text = encoding.UTF8(text or "")
 
-    -- 0. Анти-Админ проверка на диалогах (кроме диалогов очереди и редактирования объявлений)
     local clean_title_aa = title:gsub("{%x%x%x%x%x%x}", "")
     local is_news_dialog = clean_title_aa:find("Редакция") or clean_title_aa:find("РЕДАКЦИЯ")
         or clean_title_aa:find("Редактирование объявлений")
@@ -1143,7 +1109,6 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
         end
     end
 
-    -- 1A. Диалог выбора типа редакции (и на пикапе ALT, и через /newsredak): [1] Редактирование обычных объявлений
     if config.auto_catch then
         if title:find("Редактирование объявлений") or text:find("Редактирование обычных объявлений") then
             sampSendDialogResponse(dialogId, 1, 0, "")
@@ -1151,7 +1116,6 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
         end
     end
 
-    -- 1B. Диалог очереди объявлений ("Редакция") для режимов "pickup" и "/newsredak"
     if config.auto_catch and (title:find("Редакция") or title:find("РЕДАКЦИЯ") or title:find("Выберите об.явление")) then
         if text:find("На данный момент сообщений нет") or text:find("сообщений нет") then
             if config.auto_poll and (os.clock() - state.last_poll_at) < 3.0 then
@@ -1171,7 +1135,7 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
                 local is_col_header = (clean:find("Отправитель") and (clean:find("Время") or clean:find("Тип")))
                     or (clean:find("ОТПРАВИТЕЛЬ") and (clean:find("ВРЕМЯ") or clean:find("ТИП")))
                 if is_header_style or is_col_header then
-                    -- Первая строка-заголовок столбцов не считается индексом списка
+
                     is_header_style = false
                 else
                     local busy = (clean:find("В редакции") ~= nil) or (clean:find("В РЕДАКЦИИ") ~= nil)
@@ -1200,13 +1164,12 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
             end
             return false
         elseif config.auto_poll then
-            -- Все объявления заняты ("[В РЕДАКЦИИ]") или пропущены -> молча закрываем диалог, чтобы auto_poll не останавливался
+
             sampSendDialogResponse(dialogId, 0, 0, "")
             return false
         end
     end
 
-    -- 2. Перехват диалога редактирования
     if title:find("Редактирование") and text:find("Объявление от") and text:find("Сообщение") then
         state.active_ad = true
         state.dialog_id = dialogId
@@ -1232,7 +1195,6 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
     end
 end
 
--- Эмуляция ALT через пакет синхронизации игрока (1024 = Enter/Alt на пикапе)
 function sampev.onSendPlayerSync(data)
     if state.send_alt_pulse then
         data.keysData = bit.bor(data.keysData, 1024)
@@ -1240,7 +1202,6 @@ function sampev.onSendPlayerSync(data)
     end
 end
 
--- Реальный учет банковских поступлений + Анти-Админ перехват в чате
 function sampev.onServerMessage(color, text)
     if not text or text == "" then return end
     local utf_text = encoding.UTF8(text):gsub("{%x%x%x%x%x%x}", "")
@@ -1277,9 +1238,6 @@ function sampev.onServerMessage(color, text)
     end
 end
 
--- ============================================================================
--- ТЕМА И СТИЛЬ MIMGUI
--- ============================================================================
 local function apply_base_style()
     local style = imgui.GetStyle()
     local colors = style.Colors
@@ -1377,9 +1335,6 @@ local function calc_per_hour()
     return earned / elapsed_h
 end
 
--- ============================================================================
--- 1. ОБНОВЛЕННЫЙ МИНИ-HUD СЛЕВА ВНИЗУ (В ЕДИНОМ СТИЛЕ DEFAULT / APPLE)
--- ============================================================================
 imgui.OnFrame(
     function() return config.show_hud end,
     function()
@@ -1427,7 +1382,6 @@ imgui.OnFrame(
                 0.0
             )
 
-            -- Левая вертикальная полоса-индикатор статуса
             local bar_col = not config.script_enabled
                 and ui.col32(0.55, 0.58, 0.65, 0.85)
                 or (config.auto_catch
@@ -1444,7 +1398,6 @@ imgui.OnFrame(
             local rx = wp.x + ws.x - 14
             local lh = imgui.GetTextLineHeight()
 
-            -- Строка 1: Чистая прибыль + Доход/ч
             local per_hour = calc_per_hour()
             local prof_str = format_signed_money(session.net_profit)
             local rate_str = format_per_hour(per_hour)
@@ -1455,7 +1408,6 @@ imgui.OnFrame(
             local rts = imgui.CalcTextSize(rate_str)
             dl:AddText(imgui.ImVec2(rx - rts.x, wp.y + 13), ui.col32(ar, ag, ab, 0.95), rate_str)
 
-            -- Строка 2: Счетчики Ads и Cache
             local ads_str = string.format("Ads: %d", session.published + session.rejected)
             local cache_str = string.format("Cache: %d", cfg.count_cache())
             local y2 = wp.y + 15 + lh + 6
@@ -1463,11 +1415,9 @@ imgui.OnFrame(
             local cts = imgui.CalcTextSize(cache_str)
             dl:AddText(imgui.ImVec2(rx - cts.x, y2), ui.col32(0.56, 0.61, 0.70, 0.90), cache_str)
 
-            -- Тонкий разделитель
             local sep_y = y2 + lh + 7
             dl:AddLine(imgui.ImVec2(lx, sep_y), imgui.ImVec2(rx, sep_y), ui.col32(1.0, 1.0, 1.0, 0.08), 1.0)
 
-            -- Строка 3: Режим и клавиша меню
             local y3 = sep_y + 6
             local st_dot_col = bar_col
             local st_txt = (not config.script_enabled) and "OFF" or (config.auto_catch and "AUTO" or "MANUAL")
@@ -1487,9 +1437,6 @@ imgui.OnFrame(
     end
 ).HideCursor = true
 
--- ============================================================================
--- 1B. СПОКОЙНОЕ ЗАКРЫВАЕМОЕ ПРЕДУПРЕЖДЕНИЕ ОБ ОШИБКЕ API (НЕ МЕШАЕТ ИГРЕ)
--- ============================================================================
 imgui.OnFrame(
     function() return (state.api_warn_msg ~= nil) or (anim.warn_alpha > 0.01) end,
     function()
@@ -1532,7 +1479,6 @@ imgui.OnFrame(
                 0.0
             )
 
-            -- Спокойная янтарно-нейтральная точка и заголовок
             local cy = wp.y + 20
             dl:AddCircleFilled(imgui.ImVec2(wp.x + 18, cy), 4.0, ui.col32(0.88, 0.72, 0.38, 0.95), 16)
             dl:AddText(imgui.ImVec2(wp.x + 28, wp.y + 12), ui.col32(0.95, 0.94, 0.90, 1.0), u8"Пауза AI — API не ответил")
@@ -1579,9 +1525,6 @@ local function get_island_metric()
     end
 end
 
--- ============================================================================
--- 2A. ОСТРОВОК В ПОКОЕ (ИДЕАЛЬНО ГЛАДКАЯ КАПСУЛА БЕЗ ЗАХВАТА МЫШИ)
--- ============================================================================
 imgui.OnFrame(
     function()
         return config.island_always_show and not state.ad_popup_open[0] and anim.popup_alpha < 0.05
@@ -1661,9 +1604,6 @@ imgui.OnFrame(
     end
 ).HideCursor = true
 
--- ============================================================================
--- 2B. ОСТРОВОК ПРИ ПРИШЕДШЕМ ОБЪЯВЛЕНИИ (ГЛАДКОЕ РАСШИРЕНИЕ + ВЫРАВНИВАНИЕ)
--- ============================================================================
 imgui.OnFrame(
     function() return state.ad_popup_open[0] or anim.popup_alpha > 0.01 end,
     function()
@@ -1740,7 +1680,6 @@ imgui.OnFrame(
             local hdr_y = imgui.GetCursorScreenPos().y
             local lh = imgui.GetTextLineHeight()
 
-            -- Шапка островка с точным вертикальным центрированием
             dl:AddCircleFilled(imgui.ImVec2(wp.x + pad_x + 4.5, hdr_y + 10.0), 4.0, ui.col32(ar, ag, ab, 1.0), 20)
             dl:AddText(imgui.ImVec2(wp.x + pad_x + 15.0, hdr_y + (20.0 - lh) * 0.5), ui.col32(0.94, 0.96, 1.0, 1.0), u8("Объявление от " .. state.ad_author))
 
@@ -1755,7 +1694,6 @@ imgui.OnFrame(
 
             imgui.Spacing()
 
-            -- Исходный текст от игрока
             imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(10, 8))
             imgui.BeginChild("##IslandRawBox", imgui.ImVec2(-1, math.max(40.0, 44.0 * sc)), true,
                 imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
@@ -1767,7 +1705,6 @@ imgui.OnFrame(
 
             imgui.Spacing()
 
-            -- ПЛАВНОЕ ПОЯВЛЕНИЕ РЕЗУЛЬТАТА В ПОЛЕ ВВОДА + КНОПКА ПЕРЕГЕНЕРАЦИИ
             if anim.result_fade > 0.03 then
                 imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, anim.popup_alpha * anim.result_fade)
                 imgui.TextDisabled(u8"Результат ИИ (доступно редактирование):")
@@ -1784,14 +1721,12 @@ imgui.OnFrame(
                 imgui.PopStyleVar()
             end
 
-            -- АНИМИРОВАННЫЙ БЛОК ПРОГРУЗКИ (пока грузится — занимает место; при ответе уступает полю ввода)
             if state.is_loading and anim.loading_fade > 0.03 then
                 local bar_h = math.max(32.0, 36.0 * sc) * anim.loading_fade
                 ui.loading_bar("ad_loader", avail_w, bar_h, os.clock() - state.loading_start, anim.loading_fade)
                 imgui.Spacing()
             end
 
-            -- 3 КНОПКИ (желтая пауза с обратным баром справа налево + Отправить / Отклонить)
             if anim.result_fade > 0.03 then
                 local a_res = anim.result_fade
 
@@ -1847,9 +1782,6 @@ imgui.OnFrame(
     end
 )
 
--- ============================================================================
--- 3. ГЛАВНОЕ ОКНО (УНИКАЛЬНЫЙ ДИЗАЙН С ВЕРТИКАЛЬНЫМ САЙДБАРОМ, DEFAULT & APPLE)
--- ============================================================================
 local NAV_ITEMS = {
     { id = 1, icon = "workspace", label = "Workspace", sub = "Пульт управления, режимы и симулятор" },
     { id = 2, icon = "cache",     label = "Cache",     sub = "База кэша и быстрый поиск" },
@@ -1899,7 +1831,6 @@ imgui.OnFrame(
             local wp = imgui.GetWindowPos()
             local ws = imgui.GetWindowSize()
 
-            -- Ультра-гладкий векторный корпус окна (ui.col32 автоматически учитывает Style.Alpha!)
             local win_rad = ui.lerp(14.0, 20.0, ap)
             local bg_r = ui.lerp(0.045, 0.095, ap)
             local bg_g = ui.lerp(0.055, 0.095, ap)
@@ -1917,11 +1848,9 @@ imgui.OnFrame(
                 0.0
             )
 
-            -- ЛЕВЫЙ ВЕРТИКАЛЬНЫЙ САЙДБАР
             local sb_flags = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
             imgui.BeginChild("##MainSidebar", imgui.ImVec2(190, 0), true, sb_flags)
 
-            -- Брендинг
             imgui.SetCursorPosY(10)
             imgui.SetCursorPosX(12)
             ui.dot_label("NewsAI", { 0.95, 0.97, 1.0, 1.0 }, true, { ar, ag, ab, 1.0 })
@@ -1931,10 +1860,8 @@ imgui.OnFrame(
             imgui.Separator()
             imgui.Spacing()
 
-            -- Вертикальная навигация со скользящей капсулой
             state.main_tab = ui.sidebar_nav("main_vnav", NAV_ITEMS, state.main_tab, imgui.GetContentRegionAvail().x, 36)
 
-            -- Нижняя карточка статуса в сайдбаре
             imgui.SetCursorPosY(math.max(imgui.GetCursorPosY() + 8, imgui.GetWindowHeight() - 74))
             imgui.Separator()
             imgui.Spacing()
@@ -1950,13 +1877,11 @@ imgui.OnFrame(
 
             imgui.SameLine(0, 12)
 
-            -- ПРАВАЯ РАБОЧАЯ ОБЛАСТЬ С ПЛАВНЫМ ПЕРЕХОДОМ ВКЛАДОК
             imgui.BeginChild("##MainContent", imgui.ImVec2(0, 0), false,
                 imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
             local cur_nav = NAV_ITEMS[state.main_tab] or NAV_ITEMS[1]
             local content_w = imgui.GetContentRegionAvail().x
 
-            -- Шапка активной вкладки + векторная кнопка закрытия справа (в Apple — красный кружок с крестиком при наведении)
             imgui.SetCursorPos(imgui.ImVec2(14, 10))
             imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8(cur_nav.label))
             imgui.SameLine(0, 10)
@@ -1969,13 +1894,9 @@ imgui.OnFrame(
             imgui.SetCursorPosY(35)
             imgui.Separator()
 
-            -- Плавное появление + лёгкий вертикальный слайд контента
             imgui.SetCursorPosY(imgui.GetCursorPosY() + 4.0 + anim.tab_slide_y)
             imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, anim.main_alpha * anim.tab_fade)
 
-            -- ================================================================
-            -- ВКЛАДКА 1: WORKSPACE
-            -- ================================================================
             if state.main_tab == 1 then
                 imgui.BeginChild("##EditorBox", imgui.ImVec2(-1, 0), true)
                 imgui.TextDisabled(u8"Режим работы")
@@ -2065,9 +1986,6 @@ imgui.OnFrame(
                 end
                 imgui.EndChild()
 
-            -- ================================================================
-            -- ВКЛАДКА 2: CACHE
-            -- ================================================================
             elseif state.main_tab == 2 then
                 local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
                 imgui.BeginChild("##CacheWrap", imgui.ImVec2(-1, 0), true, no_sb)
@@ -2150,12 +2068,9 @@ imgui.OnFrame(
                 end
                 if to_delete then config.cache[to_delete] = nil; cfg.save() end
                 if shown == 0 then imgui.TextDisabled(u8"Кэш пуст или ничего не найдено.") end
-                imgui.EndChild() -- ##CacheList
-                imgui.EndChild() -- ##CacheWrap
+                imgui.EndChild()
+                imgui.EndChild()
 
-            -- ================================================================
-            -- ВКЛАДКА 3: ANALYTICS
-            -- ================================================================
             elseif state.main_tab == 3 then
                 local days = cfg.get_available_days()
                 local num_days = #days
@@ -2213,7 +2128,6 @@ imgui.OnFrame(
                     return "$" .. tostring(v)
                 end
 
-                -- 1. График за последние 60 минут (плавная анимация + наведение)
                 local now_ts = os.time()
                 local cur_min_ep = math.floor(now_ts / 60)
                 local min_vals = {}
@@ -2290,7 +2204,6 @@ imgui.OnFrame(
                 imgui.EndChild()
                 imgui.PopStyleVar()
 
-                -- 2. График по часам (24ч) для выбранного дня
                 local target_hour_max = 1
                 local day_sum = 0
                 local peak_h_idx, peak_h_val = 0, 0
@@ -2401,11 +2314,8 @@ imgui.OnFrame(
                     cfg.save_stats()
                 end
                 imgui.EndChild()
-                imgui.PopStyleVar() -- StatsWrap WindowPadding
+                imgui.PopStyleVar()
 
-            -- ================================================================
-            -- ВКЛАДКА 4: STYLE & HUD (DEFAULT И APPLE)
-            -- ================================================================
             elseif state.main_tab == 4 then
                 imgui.BeginChild("##VisualsBox", imgui.ImVec2(-1, 0), true)
                 imgui.TextDisabled(u8"Стиль интерфейса")
@@ -2475,9 +2385,6 @@ imgui.OnFrame(
                 if ch then config.show_hud = vh; cfg.save() end
                 imgui.EndChild()
 
-            -- ================================================================
-            -- ВКЛАДКА 5: CONFIG
-            -- ================================================================
             elseif state.main_tab == 5 then
                 imgui.BeginChild("##SettingsSide", imgui.ImVec2(175, 0), true,
                     imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
@@ -2702,7 +2609,7 @@ imgui.OnFrame(
                             state.show_api_key[0] = not state.show_api_key[0]
                         end
                     else
-                        -- Блок API ссылки для OpenAI-совместимых сервисов
+
                         imgui.Text(u8"API ссылка:")
                         imgui.SameLine(0, 8)
                         ui.info_badge("oai_url_hint", u8"Выберите стандартный адрес ChatGPT (OpenAI) или введите свой базовый адрес (DeepSeek, Groq, OpenRouter, свой прокси/локальный сервер).\nСкрипт сам подставит /v1/chat/completions при необходимости.")
@@ -2875,9 +2782,6 @@ imgui.OnFrame(
                 end
                 imgui.EndChild()
 
-            -- ================================================================
-            -- ВКЛАДКА 6: TRAINING
-            -- ================================================================
             elseif state.main_tab == 6 then
                 local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
                 imgui.BeginChild("##LearnLeft", imgui.ImVec2(225, 0), true, no_sb)
@@ -2962,9 +2866,6 @@ imgui.OnFrame(
                 end
                 imgui.EndChild()
 
-            -- ================================================================
-            -- ВКЛАДКА 7: ABOUT
-            -- ================================================================
             elseif state.main_tab == 7 then
                 imgui.BeginChild("##InfoBox", imgui.ImVec2(-1, 0), true)
                 imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8"NewsAI v1.2.0")
@@ -3000,8 +2901,8 @@ imgui.OnFrame(
                 imgui.BulletText(u8"Островок, мини-HUD, стили Default/Apple и статистика доходов")
                 imgui.EndChild()
             end
-            imgui.PopStyleVar() -- Alpha (tab_fade)
-            imgui.EndChild()     -- ##MainContent
+            imgui.PopStyleVar()
+            imgui.EndChild()
         end
         imgui.End()
         imgui.PopStyleColor()
@@ -3009,9 +2910,6 @@ imgui.OnFrame(
     end
 )
 
--- ============================================================================
--- ГЛАВНЫЙ ПОТОК И КОМАНДЫ
--- ============================================================================
 function main()
     while not isSampAvailable() do wait(100) end
     sampRegisterChatCommand("smi", function()
@@ -3030,7 +2928,6 @@ function main()
             cfg.save_stats()
         end
 
-        -- Авто-нажатие ALT (на пикапе) или /newsredak даже в свернутом режиме и при открытом чате
         if config.script_enabled and not state.anti_admin_triggered and config.auto_catch and config.auto_poll
            and not state.active_ad and os.clock() >= (state.catching_until or 0)
            and sampIsLocalPlayerSpawned()
@@ -3048,7 +2945,7 @@ function main()
                         wait(20)
                         setGameKeyState(21, 0)
                     end
-                    -- Второй импульс синхронизации (отпускание клавиши, чтобы сервер увидел новый фронт нажатия)
+
                     lua_thread.create(function()
                         wait(90)
                         if not state.active_ad and sampIsLocalPlayerSpawned() then
@@ -3061,7 +2958,7 @@ function main()
             end
         end
 
-        if wasKeyPressed(0x72) then -- VK_F3
+        if wasKeyPressed(0x72) then
             state.main_open[0] = not state.main_open[0]
         end
     end

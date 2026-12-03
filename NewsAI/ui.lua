@@ -1,4 +1,3 @@
--- Собственные кастомные ультра-плавные компоненты mimgui с нуля (Default & Apple styles)
 local imgui = require 'mimgui'
 
 local M = {}
@@ -18,7 +17,6 @@ function M.lerp(a, b, t)
     return a + (b - a) * M.saturate(t)
 end
 
--- Frame-rate independent exponential smoothing (ультра-плавность на любом FPS)
 function M.damp(cur, target, speed, dt)
     if dt <= 0.0 then return cur end
     local factor = 1.0 - math.exp(-speed * dt)
@@ -76,7 +74,6 @@ local function get_anim(id, init_val)
     return anim_state[id]
 end
 
--- Круглый бейдж (i) с подсказкой при наведении
 function M.info_badge(id, tooltip_text)
     local p = imgui.GetCursorScreenPos()
     local dl = imgui.GetWindowDrawList()
@@ -100,7 +97,6 @@ function M.info_badge(id, tooltip_text)
     end
 end
 
--- Векторное ультра-нежное скругление (кривые Безье / squircle + мягкое внешнее свечение по всему периметру)
 function M.draw_smooth_box(dl, p1, p2, radius, bg_col, border_col, thickness, glow_rgb, glow_alpha)
     local pad = 2.0
     local x1, y1 = p1.x + pad, p1.y + pad
@@ -167,7 +163,6 @@ function M.draw_smooth_box(dl, p1, p2, radius, bg_col, border_col, thickness, gl
     end
 end
 
--- Векторные мини-иконки для вертикального сайдбара (без внешних шрифтов)
 function M.draw_nav_icon(dl, kind, cx, cy, col)
     if kind == "workspace" then
         dl:AddRect(imgui.ImVec2(cx - 6, cy - 5), imgui.ImVec2(cx + 6, cy + 5), col, 2.0, nil, 1.3)
@@ -189,7 +184,7 @@ function M.draw_nav_icon(dl, kind, cx, cy, col)
         dl:AddLine(imgui.ImVec2(cx - 6, cy + 3), imgui.ImVec2(cx + 6, cy + 3), col, 1.2)
         dl:AddCircleFilled(imgui.ImVec2(cx + 2, cy + 3), 2.1, col, 12)
     elseif kind == "training" then
-        -- Нейро-узлы и связи (AI Training)
+
         dl:AddLine(imgui.ImVec2(cx, cy - 4.2), imgui.ImVec2(cx - 4.4, cy + 3.6), col, 1.25)
         dl:AddLine(imgui.ImVec2(cx, cy - 4.2), imgui.ImVec2(cx + 4.4, cy + 3.6), col, 1.25)
         dl:AddLine(imgui.ImVec2(cx - 4.4, cy + 3.6), imgui.ImVec2(cx + 4.4, cy + 3.6), col, 1.15)
@@ -203,7 +198,6 @@ function M.draw_nav_icon(dl, kind, cx, cy, col)
     end
 end
 
--- Круглый цветовой акцент-переключатель (для выбора цвета темы)
 function M.color_circle(id, radius, rgb, is_selected, tooltip_label)
     local dt = imgui.GetIO().DeltaTime
     local p = imgui.GetCursorScreenPos()
@@ -251,8 +245,6 @@ function M.color_circle(id, radius, rgb, is_selected, tooltip_label)
     return clicked
 end
 
--- Векторная кнопка закрытия / удаления с настоящим крестиком (AddLine)
--- Если opts.apple_traffic == true: в стиле Apple становится красным кружком, внутри которого при наведении появляется крестик
 function M.icon_close_btn(id, size, opts)
     opts = opts or {}
     local dt = imgui.GetIO().DeltaTime
@@ -274,7 +266,7 @@ function M.icon_close_btn(id, size, opts)
 
     if opts.apple_traffic and ap > 0.05 then
         local r = (size * 0.5 - 2.0) * (1.0 - dat.press * 0.08)
-        -- Default фон + обводка смешиваются с Apple красным кружком
+
         local def_bg = { 0.16, 0.18, 0.24, 0.72 }
         local def_hov = { 0.85, 0.25, 0.28, 1.0 }
         local ap_bg = { 1.0, 0.37, 0.34, 0.90 + dat.hover * 0.10 }
@@ -295,7 +287,6 @@ function M.icon_close_btn(id, size, opts)
             dl:AddCircle(imgui.ImVec2(cx, cy), r, M.col32(0.85, 0.30, 0.32, (0.35 + dat.hover * 0.55) * (1.0 - ap) * a_mul), 24, 1.0)
         end
 
-        -- Крестик внутри: в Default виден всегда, в Apple появляется при наведении!
         local cross_a = M.lerp(0.82 + dat.hover * 0.18, dat.hover * 0.95, ap) * a_mul
         if cross_a > 0.02 then
             local xr = r * 0.36
@@ -328,7 +319,6 @@ function M.icon_close_btn(id, size, opts)
     return clicked
 end
 
--- Кастомная кнопка перегенерации / обновления с векторной круговой стрелкой
 function M.icon_refresh_btn(id, size, opts)
     opts = opts or {}
     local dt = imgui.GetIO().DeltaTime
@@ -394,7 +384,6 @@ function M.icon_refresh_btn(id, size, opts)
     return clicked
 end
 
--- Кастомная кнопка (адаптируется под Default и Apple)
 function M.button(id, size, label, opts)
     opts = opts or {}
     local dt = imgui.GetIO().DeltaTime
@@ -463,7 +452,6 @@ function M.button(id, size, label, opts)
     return clicked
 end
 
--- Сегментированный переключатель с плавно скользящей подложкой (macOS UISegmentedControl style)
 function M.segmented(id, options, current_val, height)
     height = height or 30
     local dt = imgui.GetIO().DeltaTime
@@ -521,7 +509,6 @@ function M.segmented(id, options, current_val, height)
     return new_val ~= current_val, new_val
 end
 
--- Кастомный свитч-тогл (плавно меняет форму от Default к настоящему iOS Switch!)
 function M.toggle(id, label, value)
     local dt = imgui.GetIO().DeltaTime
     local p = imgui.GetCursorScreenPos()
@@ -584,7 +571,6 @@ function M.toggle(id, label, value)
     return clicked, value
 end
 
--- Линейный плавный слайдер с фиксированным шагом (чтобы значения не сбивались)
 local function draw_custom_slider(id, label, val, min_v, max_v, fmt, is_int, step)
     local dt = imgui.GetIO().DeltaTime
     local dl = imgui.GetWindowDrawList()
@@ -699,7 +685,6 @@ function M.slider_int(id, label, val, min_v, max_v, fmt, step)
     return draw_custom_slider(id, label, val, min_v, max_v, fmt or "%d", true, step)
 end
 
--- Вертикальная навигация с плавно скользящей капсулой-индикатором
 function M.sidebar_nav(id, items, active_idx, width, item_h)
     item_h = item_h or 36
     local dt = imgui.GetIO().DeltaTime
@@ -767,7 +752,6 @@ function M.sidebar_nav(id, items, active_idx, width, item_h)
     return new_idx
 end
 
--- Группа боковых вкладок (в Config) со скользящей капсулой — идентично главному сайдбару
 function M.side_tabs_group(id, labels, active_idx, width, item_h)
     item_h = item_h or 34
     width = width or imgui.GetContentRegionAvail().x
@@ -835,7 +819,6 @@ function M.side_tabs_group(id, labels, active_idx, width, item_h)
     return new_idx
 end
 
--- Широкая жёлтая кнопка приостановки автопубликации с обратным прогресс-баром СПРАВА НАЛЕВО
 function M.countdown_pause_button(id, width, height, label, remaining, total, is_paused, alpha)
     alpha = alpha or 1.0
     local dt = imgui.GetIO().DeltaTime
@@ -886,7 +869,6 @@ function M.countdown_pause_button(id, width, height, label, remaining, total, is
     return clicked
 end
 
--- Анимированный широкий элемент прогрузки "Обработка объявления..."
 function M.loading_bar(id, width, height, elapsed, alpha)
     alpha = alpha or 1.0
     if alpha <= 0.01 or height <= 1.0 then return end
@@ -937,7 +919,6 @@ function M.loading_bar(id, width, height, elapsed, alpha)
     dl:AddText(imgui.ImVec2(p2.x - tts.x - 14, p.y + (height - tts.y) * 0.5), M.col32(ar, ag, ab, alpha), time_txt)
 end
 
--- Векторный индикатор-точка с текстом (без символов ●/○, которые могут рендериться как '?')
 function M.dot_label(text, rgba, filled, dot_rgba)
     local p = imgui.GetCursorScreenPos()
     local dl = imgui.GetWindowDrawList()
