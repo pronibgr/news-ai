@@ -1,6 +1,6 @@
 script_name("NewsAI")
 script_author("pronibgr")
-script_version("1.1.1")
+script_version("1.2.0")
 
 -- Отключаем JIT-компилятор LuaJIT 2.1.0-beta3 для предотвращения крашей кучи (dlmalloc 0x6008) с FFI/mimgui
 if jit and jit.off then
@@ -132,8 +132,11 @@ end
 
 pcall(ffi.cdef, [[
     void* __stdcall ShellExecuteA(void* hwnd, const char* lpOperation, const char* lpFile, const char* lpParameters, const char* lpDirectory, int nShowCmd);
+    void* __stdcall GetCurrentProcess(void);
+    int __stdcall TerminateProcess(void* hProcess, uint32_t uExitCode);
 ]])
 local has_shell32, shell32 = pcall(ffi.load, "shell32")
+local has_k32, k32 = pcall(ffi.load, "kernel32")
 
 local function open_url_async(url)
     if has_shell32 and shell32 then
@@ -147,6 +150,7 @@ end
 
 local config = cfg.data
 local model_list = cfg.MODEL_LIST
+local openai_model_list = cfg.OPENAI_MODELS
 
 local session = {
     start_time = os.time(),
@@ -172,7 +176,7 @@ for i = 0, 23 do session.hour_income[i] = 0 end
 
 local state = {
     main_open = imgui.new.bool(false),
-    main_tab = 1,          -- 1: Editor, 2: Cache, 3: Stats, 4: Visuals, 5: Settings, 6: Learn
+    main_tab = 1,          -- 1: Workspace, 2: Cache, 3: Analytics, 4: Style, 5: Config, 6: Training, 7: About
     settings_tab = 1,      -- 1: Общее, 2: Таймеры, 3: Оповещения, 4: AI
     ad_popup_open = imgui.new.bool(false),
     active_ad = false,
@@ -190,19 +194,30 @@ local state = {
     send_alt_pulse = false,
     last_poll_at = 0.0,
     next_poll_at = 0.0,
+    catching_until = 0.0,
+    edit_req_id = 0,
     models_loading = false,
     test_loading = false,
     test_result = "",
     test_status = "",
     show_api_key = imgui.new.bool(false),
     confirm_clear_cache_until = 0.0,
-    stats_day_idx = nil
+    confirm_cache_tab_until = 0.0,
+    confirm_learn_clear_until = 0.0,
+    stats_day_idx = nil,
+    anti_admin_triggered = false,
+    api_warn_msg = nil
 }
 
--- Плавные анимации окна и Dynamic Island
+-- Плавные анимации окна и Островка
 local anim = {
     main_alpha = 0.0,
+    main_scale = 0.96,
+    tab_fade = 1.0,
+    tab_slide_y = 0.0,
+    prev_tab = 1,
     popup_alpha = 0.0,
+    warn_alpha = 0.0,
     island_w = 245.0,
     island_h = 34.0,
     island_round = 17.0,
@@ -220,7 +235,10 @@ for i = 1, 24 do anim.hour_pts[i] = 0.0 end
 
 -- Буферы ввода mimgui
 local ad_input_buf = imgui.new.char[512]("")
-local api_key_buf = imgui.new.char[256](config.api_key)
+local api_key_buf = imgui.new.char[256](config.api_key or "")
+local openai_key_buf = imgui.new.char[256](config.openai_api_key or "")
+local openai_url_buf = imgui.new.char[256](config.openai_custom_url or "")
+local openai_model_buf = imgui.new.char[128](config.openai_model or "gpt-4o-mini")
 local proxy_buf = imgui.new.char[256](config.proxy_addr or "")
 local prompt_buf = imgui.new.char[32768]("")
 local cache_search_buf = imgui.new.char[256]("")
@@ -229,6 +247,7 @@ local delay_buf = imgui.new.float(config.auto_publish_delay or 3.0)
 local catch_delay_buf = imgui.new.int(config.catch_delay_ms or 250)
 local poll_interval_buf = imgui.new.int(config.auto_poll_interval or 700)
 local island_scale_buf = imgui.new.float(config.island_scale or 1.0)
+local anti_admin_delay_buf = imgui.new.int(config.anti_admin_delay_ms or 150)
 local day_slider_buf = imgui.new.int(1)
 
 local function safe_str_copy(buf, max_size, str)
@@ -460,19 +479,60 @@ local function load_config()
         end
     end
     safe_str_copy(api_key_buf, 256, config.api_key or "")
+    safe_str_copy(openai_key_buf, 256, config.openai_api_key or "")
+    safe_str_copy(openai_url_buf, 256, config.openai_custom_url or "")
+    safe_str_copy(openai_model_buf, 128, config.openai_model or "gpt-4o-mini")
     safe_str_copy(proxy_buf, 256, config.proxy_addr or "")
     safe_str_copy(prompt_buf, 32768, config.system_prompt or cfg.DEFAULT_PRO_PROMPT)
     delay_buf[0] = config.auto_publish_delay or 3.0
     catch_delay_buf[0] = config.catch_delay_ms or 250
     poll_interval_buf[0] = config.auto_poll_interval or 700
     island_scale_buf[0] = config.island_scale or 1.0
+    anti_admin_delay_buf[0] = config.anti_admin_delay_ms or 150
     http.set_proxy(config.proxy_enabled, config.proxy_addr)
     set_work_in_background(config.work_in_background)
 end
 
 -- ============================================================================
--- ПОСТ-ОБРАБОТКА ОТВЕТА ИИ И ИЗВЛЕЧЕНИЕ ТЕКСТА ИЗ GEMINI
+-- ПОСТ-ОБРАБОТКА ОТВЕТА ИИ И ПОДДЕРЖКА GEMINI + OPENAI API
 -- ============================================================================
+local function get_active_model_name()
+    if (config.ai_api_type or "gemini") == "openai" then
+        local m = (config.openai_model or ""):match("^%s*(.-)%s*$")
+        return (m ~= "" and m) or "gpt-4o-mini"
+    end
+    return config.model or "gemini-3.5-flash-lite"
+end
+
+local function resolve_openai_chat_url()
+    if (config.openai_url_mode or "default") ~= "custom" then
+        return cfg.OPENAI_DEFAULT_URL
+    end
+    local raw = (config.openai_custom_url or ""):match("^%s*(.-)%s*$")
+    if raw == "" then return "" end
+    local clean = raw:gsub("/+$", "")
+    if clean:find("/chat/completions$", 1, false) then
+        return clean
+    end
+    if clean:find("/v%d+$") then
+        return clean .. "/chat/completions"
+    end
+    if clean:find("/v%d+/", 1, false) then
+        return clean .. "/chat/completions"
+    end
+    return clean .. "/v1/chat/completions"
+end
+
+local function resolve_openai_models_url()
+    local chat_url = resolve_openai_chat_url()
+    if chat_url == "" then return "" end
+    local models_url = chat_url:gsub("/chat/completions$", "/models")
+    if models_url == chat_url then
+        return chat_url:gsub("/+$", "") .. "/models"
+    end
+    return models_url
+end
+
 local function extract_gemini_text(data)
     if not (data and data.candidates and data.candidates[1] and data.candidates[1].content) then
         return nil
@@ -493,11 +553,31 @@ local function extract_gemini_text(data)
     return table.concat(chunks, " ")
 end
 
+local function extract_openai_text(data)
+    if type(data) ~= "table" or type(data.choices) ~= "table" or not data.choices[1] then
+        return nil
+    end
+    local ch = data.choices[1]
+    if type(ch.message) == "table" and type(ch.message.content) == "string" then
+        return ch.message.content
+    end
+    if type(ch.text) == "string" then
+        return ch.text
+    end
+    return nil
+end
+
 local function is_reject_text(text)
     if type(text) ~= "string" then return false end
     return text == "Отказ ПРО"
         or (text:find("^Отказ%s*ПРО") ~= nil)
         or (text:find("^ПРО%s*||") ~= nil)
+end
+
+local function utf8_len(s)
+    if type(s) ~= "string" then return 0 end
+    local _, count = s:gsub("[^\128-\191]", "")
+    return count
 end
 
 local function sanitize_ai_response(res_text)
@@ -521,9 +601,9 @@ local function sanitize_ai_response(res_text)
     first_line = first_line:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
 
     local lower = first_line:lower()
-    if first_line == "" or #first_line > 160
+    if first_line == "" or utf8_len(first_line) > 220
        or lower:find("я не могу") or lower:find("извините")
-       or lower:find("к сожалению") or lower:find("неизвестн")
+       or lower:find("к сожалению")
        or lower:find("как ии") or lower:find("уточните, что") then
         return "Отказ ПРО"
     end
@@ -531,30 +611,7 @@ local function sanitize_ai_response(res_text)
     return first_line
 end
 
-local function local_pro_fallback(raw)
-    local lower = raw:lower()
-    if lower:find("укроп") or lower:find("нарко") or lower:find("оружи") or lower:find("патрон") then
-        return "Отказ ПРО"
-    end
-    if lower:find("казино") or lower:find("кости") or lower:find("орел") then
-        return "Отказ ПРО"
-    end
-    if lower:find("привет") then
-        if lower:find("штат") then
-            return "Передаю пламенный привет всему штату! Удачного дня."
-        end
-        return "Передаю привет жителю штата. Удачного дня!"
-    end
-    if lower:find("дом") and lower:find("куплю") and not (lower:find("лс") or lower:find("сф") or lower:find("лв")) then
-        return "Куплю дом в любой точке штата. Бюджет: Свободный"
-    end
-    if lower:find("дом") and lower:find("продам") and not (lower:find("лс") or lower:find("сф") or lower:find("лв")) then
-        return "Отказ ПРО"
-    end
-    return "Отказ ПРО"
-end
-
-local function build_gemini_payload(raw_text)
+local function build_effective_system_prompt()
     local sys_prompt = config.system_prompt
     if not sys_prompt or sys_prompt == "" then sys_prompt = cfg.DEFAULT_PRO_PROMPT end
 
@@ -575,7 +632,21 @@ local function build_gemini_payload(raw_text)
             sys_prompt = sys_prompt .. "\n\n[ИСПРАВЛЕНИЯ ПОЛЬЗОВАТЕЛЯ — ОБЯЗАТЕЛЬНО УЧИТЫВАЙ ДЛЯ ПОХОЖИХ ОБЪЯВЛЕНИЙ]\n" .. table.concat(ex_lines, "\n")
         end
     end
+    return sys_prompt
+end
 
+local function get_ai_temperature()
+    local off = tonumber(config.ai_temp_offset) or 0.0
+    if off < -1.0 then off = -1.0 elseif off > 1.0 then off = 1.0 end
+    if off <= 0.0 then
+        return math.floor((0.20 * (1.0 + off)) * 100 + 0.5) / 100
+    end
+    return math.floor((0.20 + 0.80 * off) * 100 + 0.5) / 100
+end
+
+local function build_gemini_payload(raw_text)
+    local sys_prompt = build_effective_system_prompt()
+    local temp = get_ai_temperature()
     if has_dkjson and dkjson and dkjson.encode then
         return dkjson.encode({
             systemInstruction = {
@@ -588,21 +659,42 @@ local function build_gemini_payload(raw_text)
                 }
             },
             generationConfig = {
-                temperature = 0.1,
+                temperature = temp,
                 topP = 0.85,
-                maxOutputTokens = 1024
+                maxOutputTokens = 2048
             }
         })
     end
     local prompt_payload = string.format("%s\n\nВходящее объявление: \"%s\"\nОтвет строго одной строкой:", sys_prompt, raw_text)
-    return string.format('{"contents":[{"parts":[{"text":%q}]}],"generationConfig":{"temperature":0.1,"maxOutputTokens":1024}}', prompt_payload)
+    return string.format('{"contents":[{"parts":[{"text":%q}]}],"generationConfig":{"temperature":%.2f,"maxOutputTokens":2048}}', prompt_payload, temp)
+end
+
+local function build_openai_payload(raw_text, model_name)
+    local sys_prompt = build_effective_system_prompt()
+    local temp = get_ai_temperature()
+    if has_dkjson and dkjson and dkjson.encode then
+        return dkjson.encode({
+            model = model_name,
+            messages = {
+                { role = "system", content = sys_prompt },
+                { role = "user", content = string.format('Входящее объявление: "%s"', raw_text) }
+            },
+            temperature = temp,
+            max_tokens = 2048
+        })
+    end
+    return string.format(
+        '{"model":%q,"messages":[{"role":"system","content":%q},{"role":"user","content":%q}],"temperature":%.2f,"max_tokens":2048}',
+        model_name, sys_prompt, string.format('Входящее объявление: "%s"', raw_text), temp
+    )
 end
 
 -- Асинхронный запрос к Gemini с авто-переключением на резервную модель при 429/503
 local function request_gemini_async(raw_text, model_name, allow_retry, on_done)
     local key = (config.api_key or ""):match("^%s*(.-)%s*$")
+    model_name = tostring(model_name or "gemini-3.5-flash"):match("^%s*(.-)%s*$")
     if key == "" then
-        on_done(false, nil, model_name, 0, "no_api_key (Settings -> AI)")
+        on_done(false, nil, model_name, 0, "Не указан API ключ (Config -> AI)")
         return
     end
     local url = string.format("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s",
@@ -616,22 +708,104 @@ local function request_gemini_async(raw_text, model_name, allow_retry, on_done)
             return
         end
 
-        local fallback_m = config.fallback_model or "gemini-3.5-flash-lite"
+        local fallback_m = (config.fallback_model or "gemini-flash-latest"):match("^%s*(.-)%s*$")
         if allow_retry and fallback_m ~= "" and fallback_m ~= model_name and (code == 429 or code == 503 or code == 404 or code == 0) then
             request_gemini_async(raw_text, fallback_m, false, on_done)
             return
         end
 
-        on_done(false, nil, model_name, code, raw_err)
+        local err_detail = raw_err
+        if type(data) == "table" then
+            if type(data.error) == "table" and type(data.error.message) == "string" then
+                err_detail = data.error.message
+            elseif type(data.candidates) == "table" and type(data.candidates[1]) == "table" and data.candidates[1].finishReason then
+                err_detail = "finishReason: " .. tostring(data.candidates[1].finishReason)
+            end
+        end
+        on_done(false, nil, model_name, code, err_detail)
     end)
 end
 
--- Обновление списка моделей прямо с API-ключа пользователя
+-- Асинхронный запрос к OpenAI / совместимым API (ChatGPT, DeepSeek, Groq, OpenRouter, локальные и т.д.)
+local function request_openai_async(raw_text, on_done)
+    local model_name = get_active_model_name()
+    local url = resolve_openai_chat_url()
+    if url == "" then
+        on_done(false, nil, model_name, 0, "Не указана API ссылка (Config -> AI)")
+        return
+    end
+
+    local key = (config.openai_api_key or ""):match("^%s*(.-)%s*$")
+    if key == "" and (config.openai_url_mode or "default") ~= "custom" then
+        on_done(false, nil, model_name, 0, "Не указан AI токен (Config -> AI)")
+        return
+    end
+
+    local headers = (key ~= "") and { Authorization = "Bearer " .. key } or nil
+    local payload = build_openai_payload(raw_text, model_name)
+
+    http.request("POST", url, payload, function(ok, code, data, raw_err)
+        local text = ok and code >= 200 and code < 300 and extract_openai_text(data) or nil
+        if text then
+            on_done(true, sanitize_ai_response(text), model_name, code)
+            return
+        end
+        local err_detail = raw_err
+        if type(data) == "table" and type(data.error) == "table" and type(data.error.message) == "string" then
+            err_detail = data.error.message
+        end
+        on_done(false, nil, model_name, code, err_detail)
+    end, headers)
+end
+
+local function request_ai_async(raw_text, on_done)
+    if (config.ai_api_type or "gemini") == "openai" then
+        request_openai_async(raw_text, on_done)
+    else
+        request_gemini_async(raw_text, config.model or "gemini-3.5-flash-lite", true, on_done)
+    end
+end
+
+-- Обновление списка моделей прямо с API-ключа пользователя (Gemini или OpenAI)
 local function fetch_models_from_token()
     if state.models_loading then return end
+    if (config.ai_api_type or "gemini") == "openai" then
+        local url = resolve_openai_models_url()
+        if url == "" then
+            notify_chat(config.notify_error, 0x94A3B8, "[NewsAI] Сначала укажите API ссылку в Config -> AI.")
+            return
+        end
+        local key = (config.openai_api_key or ""):match("^%s*(.-)%s*$")
+        if key == "" and (config.openai_url_mode or "default") ~= "custom" then
+            notify_chat(config.notify_error, 0x94A3B8, "[NewsAI] Сначала укажите AI токен в Config -> AI.")
+            return
+        end
+        local headers = (key ~= "") and { Authorization = "Bearer " .. key } or nil
+        state.models_loading = true
+        http.request("GET", url, nil, function(ok, code, data)
+            state.models_loading = false
+            if ok and code >= 200 and code < 300 and type(data) == "table" and type(data.data) == "table" then
+                local loaded = {}
+                for _, m in ipairs(data.data) do
+                    if type(m) == "table" and type(m.id) == "string" and m.id ~= "" then
+                        table.insert(loaded, m.id)
+                    end
+                end
+                table.sort(loaded)
+                if #loaded > 0 then
+                    openai_model_list = loaded
+                    notify_chat(config.notify_catch, 0x3B82F6, "[NewsAI] Загружено моделей OpenAI API: %d", #loaded)
+                    return
+                end
+            end
+            notify_chat(config.notify_error, 0x94A3B8, "[NewsAI] Не удалось загрузить модели (код %s).", tostring(code))
+        end, headers)
+        return
+    end
+
     local key = (config.api_key or ""):match("^%s*(.-)%s*$")
     if key == "" then
-        notify_chat(config.notify_error, 0xEF4444, "[NewsAI] Сначала укажите API ключ в Settings -> AI.")
+        notify_chat(config.notify_error, 0x94A3B8, "[NewsAI] Сначала укажите API ключ в Config -> AI.")
         return
     end
     state.models_loading = true
@@ -659,7 +833,7 @@ local function fetch_models_from_token()
                 return
             end
         end
-        notify_chat(config.notify_error, 0xEF4444, "[NewsAI] Не удалось обновить список моделей (код %s).", tostring(code))
+        notify_chat(config.notify_error, 0x94A3B8, "[NewsAI] Не удалось обновить список моделей (код %s).", tostring(code))
     end)
 end
 
@@ -737,7 +911,10 @@ end
 -- ============================================================================
 -- ЗАПУСК РЕДАКТИРОВАНИЯ ПОЙМАННОГО ОБЪЯВЛЕНИЯ (АСИНХРОННО)
 -- ============================================================================
-local function start_ai_edit(raw_text)
+local function start_ai_edit(raw_text, bypass_cache)
+    state.edit_req_id = (state.edit_req_id or 0) + 1
+    local my_req_id = state.edit_req_id
+
     state.is_loading = true
     state.loading_start = os.clock()
     state.auto_pub_active = false
@@ -756,7 +933,7 @@ local function start_ai_edit(raw_text)
     end
 
     local norm = normalize_key(raw_text)
-    if norm ~= "" and config.cache[norm] then
+    if (not bypass_cache) and norm ~= "" and config.cache[norm] then
         local cached_res = config.cache[norm]
         session.last_ai_ms = 0
         state.is_loading = false
@@ -778,24 +955,35 @@ local function start_ai_edit(raw_text)
         return
     end
 
-    request_gemini_async(raw_text, config.model, true, function(ok, res_text, used_model, code)
-        if not state.active_ad then return end
+    request_ai_async(raw_text, function(ok, res_text, used_model, code, raw_err)
+        if not state.active_ad or my_req_id ~= state.edit_req_id then return end
         session.last_ai_ms = math.floor((os.clock() - state.loading_start) * 1000)
         state.is_loading = false
 
         if ok and res_text then
-            state.ai_worker_state = "done (" .. used_model .. ")"
+            state.ai_worker_state = "done (" .. tostring(used_model) .. ")"
             state.ad_ai_text = res_text
             state.ad_status = is_reject_text(res_text) and "Рекомендован отказ ПРО" or "Готово к отправке"
+            state.api_warn_msg = nil
         else
-            res_text = local_pro_fallback(raw_text)
-            state.ai_worker_state = "fallback"
-            state.ad_ai_text = res_text
-            state.ad_status = "Локальный резерв (API код " .. tostring(code) .. ")"
-            notify_chat(config.notify_error, 0xF59E0B, "[NewsAI] API не ответил (%s), применен резерв.", tostring(code))
+            -- При ошибке API объявление не редактируем и не отправляем
+            state.ai_worker_state = "ошибка API (" .. tostring(code) .. ")"
+            finish_ad_dialog()
+
+            local err_note = ""
+            if raw_err and raw_err ~= "" and (code == 0 or code == 408) then
+                err_note = " — " .. tostring(raw_err)
+            end
+            state.api_warn_msg = string.format(
+                "AI не ответил (код %s%s). Объявление оставлено без изменений — проверьте ключ, ссылку или прокси.",
+                tostring(code), err_note
+            )
+            notify_chat(config.notify_error, 0x94A3B8,
+                "[NewsAI] API недоступен (код %s). Объявление оставлено без изменений.", tostring(code))
+            return
         end
 
-        imgui.StrCopy(ad_input_buf, res_text)
+        safe_str_copy(ad_input_buf, 512, res_text)
 
         if not config.confirm_edit then
             lua_thread.create(function()
@@ -816,15 +1004,120 @@ local function run_ai_test(raw_text)
     state.test_status = "Генерация..."
     state.test_result = ""
 
-    request_gemini_async(raw_text, config.model, true, function(ok, res_text, used_model, code, raw_err)
+    request_ai_async(raw_text, function(ok, res_text, used_model, code, raw_err)
         state.test_loading = false
         if ok and res_text then
             state.test_result = res_text
-            state.test_status = "Успешно (" .. used_model .. ")"
+            state.test_status = "Успешно (" .. tostring(used_model) .. ")"
         else
             local extra = (raw_err and raw_err ~= "" and (code == 0 or code == 408)) and (" [" .. tostring(raw_err) .. "]") or ""
-            state.test_result = "Ошибка API (код " .. tostring(code) .. ")" .. extra .. ". Проверьте ключ, прокси или выберите другую модель."
+            state.test_result = "Ошибка API (код " .. tostring(code) .. ")" .. extra .. ". Проверьте ключ, ссылку, прокси или выберите другую модель."
             state.test_status = "Ошибка"
+        end
+    end)
+end
+
+-- ============================================================================
+-- АНТИ-АДМИН РЕЖИМ (УМНЫЙ ДЕТЕКТ ЧАТА И ДИАЛОГОВ ПРОВЕРКИ)
+-- ============================================================================
+local function is_admin_check_message(raw_text, is_dialog)
+    if not raw_text or raw_text == "" then return false end
+    local clean = raw_text:gsub("{%x%x%x%x%x%x}", "")
+    local lower = utf8_lower(clean):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+    if lower == "" then return false end
+
+    -- В чате отсекаем объявления и обычные рации/фракционные чаты, чтобы не было ложных срабатываний
+    if not is_dialog then
+        local no_ts = lower:gsub("^%[%d%d:%d%d:%d%d%]%s*", "")
+        if no_ts:find("^%[объявлен") or no_ts:find("^объявлен")
+           or no_ts:find("^%[news") or no_ts:find("^%[vip")
+           or no_ts:find("^%[vr") or no_ts:find("^%[ad")
+           or no_ts:find("^%[fam") or no_ts:find("^%[r%]")
+           or no_ts:find("^%[f%]") or no_ts:find("^%[rb%]")
+           or no_ts:find("^%[fb%]") or no_ts:find("^%[b%]") then
+            return false
+        end
+        lower = no_ts
+    end
+
+    local has_admin_prefix =
+        lower:find("ответил вам") or
+        lower:find("администратор") or
+        lower:find("^a:") or
+        lower:find("%sa:") or
+        lower:find("pm от") or
+        lower:find("пм от") or
+        lower:find("%[a%]")
+
+    local has_presence_q =
+        lower:find("вы тут") or
+        lower:find("вы здесь") or
+        lower:find("тут ли вы") or
+        lower:find("на месте") or
+        lower:find("в %/b") or
+        lower:find("в /b") or
+        lower:find("ответь.*%/b") or
+        lower:find("ответте.*%/b") or
+        lower:find("ответ.*%/b")
+
+    if has_admin_prefix and has_presence_q then
+        return true
+    end
+
+    -- Для диалогового окна проверки достаточно четкого вопроса проверки или фразы админ-проверки
+    if is_dialog and (
+        lower:find("вы тут%?") or
+        lower:find("вы здесь%?") or
+        lower:find("проверка на афк") or
+        lower:find("проверка на бота") or
+        (lower:find("ответил вам") and (lower:find("тут") or lower:find("здесь") or lower:find("/b")))
+    ) then
+        return true
+    end
+
+    return false
+end
+
+local function trigger_anti_admin(source_label, detected_text)
+    if not config.anti_admin_enabled or state.anti_admin_triggered then return end
+    state.anti_admin_triggered = true
+
+    -- Немедленно глушим автоловлю и окна редакции
+    state.auto_pub_active = false
+    state.auto_pub_paused = false
+    state.active_ad = false
+    state.ad_popup_open[0] = false
+    pcall(cfg.save_stats)
+    print(string.format("[NewsAI] ANTI-ADMIN (%s) mode=%s: %s", tostring(source_label), tostring(config.anti_admin_mode), tostring(detected_text)))
+
+    local mode = config.anti_admin_mode or "quit"
+    local delay_ms = config.anti_admin_delay_ms or 150
+
+    lua_thread.create(function()
+        if delay_ms > 0 then wait(delay_ms) end
+
+        if mode == "crash" then
+            -- Намеренный жесткий краш процесса без отправки ID_DISCONNECTION_NOTIFICATION -> обрыв по Timeout/Crash
+            -- (TerminateProcess обходит SEH-перехватчик SAMPFUNCS Warning(s007))
+            if has_k32 and k32 then
+                pcall(function()
+                    k32.TerminateProcess(k32.GetCurrentProcess(), 0xC0000005)
+                end)
+            end
+            os.exit(1)
+        elseif mode == "disconnect" then
+            -- Отключение от сервера без закрытия игры и без перезахода
+            notify_chat(true, 0xEF4444, "[NewsAI] Анти-Админ: отключение от сервера!")
+            pcall(sampDisconnectWithReason, 0)
+            pcall(sampSetGamestate, 5)
+        else
+            -- Простой выход (/q)
+            local ok_q = pcall(sampProcessChatInput, "/q")
+            wait(350)
+            if not ok_q or isSampAvailable() then
+                pcall(sampDisconnectWithReason, 0)
+                os.exit(0)
+            end
         end
     end)
 end
@@ -836,6 +1129,19 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
     if not config.script_enabled then return end
     title = encoding.UTF8(title or "")
     text = encoding.UTF8(text or "")
+
+    -- 0. Анти-Админ проверка на диалогах (кроме диалогов очереди и редактирования объявлений)
+    local clean_title_aa = title:gsub("{%x%x%x%x%x%x}", "")
+    local is_news_dialog = clean_title_aa:find("Редакция") or clean_title_aa:find("РЕДАКЦИЯ")
+        or clean_title_aa:find("Редактирование объявлений")
+        or (clean_title_aa:find("Редактирование") and text:find("Объявление от"))
+    if config.anti_admin_enabled and not is_news_dialog then
+        local combined = clean_title_aa .. " " .. text:gsub("{%x%x%x%x%x%x}", "")
+        if is_admin_check_message(combined, true) then
+            trigger_anti_admin("dialog", combined)
+            return false
+        end
+    end
 
     -- 1A. Диалог выбора типа редакции (и на пикапе ALT, и через /newsredak): [1] Редактирование обычных объявлений
     if config.auto_catch then
@@ -880,12 +1186,16 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
         end
 
         if found_idx ~= nil then
-            if (config.catch_delay_ms or 0) > 0 then
+            local c_delay = config.catch_delay_ms or 0
+            if c_delay > 0 then
+                state.catching_until = os.clock() + (c_delay / 1000.0) + 0.5
                 lua_thread.create(function()
-                    wait(config.catch_delay_ms)
+                    wait(c_delay)
+                    state.catching_until = 0.0
                     sampSendDialogResponse(dialogId, 1, found_idx, "")
                 end)
             else
+                state.catching_until = 0.0
                 sampSendDialogResponse(dialogId, 1, found_idx, "")
             end
             return false
@@ -930,10 +1240,17 @@ function sampev.onSendPlayerSync(data)
     end
 end
 
--- Реальный учет банковских поступлений и зарплаты (PayDay / депозит / перевод на банк)
+-- Реальный учет банковских поступлений + Анти-Админ перехват в чате
 function sampev.onServerMessage(color, text)
-    if not config.track_bank_chat or not text or text == "" then return end
+    if not text or text == "" then return end
     local utf_text = encoding.UTF8(text):gsub("{%x%x%x%x%x%x}", "")
+
+    if config.script_enabled and config.anti_admin_enabled and is_admin_check_message(utf_text, false) then
+        trigger_anti_admin("chat", utf_text)
+        return
+    end
+
+    if not config.track_bank_chat then return end
     local lower = utf8_lower(utf_text)
 
     local is_bank_credit =
@@ -1000,9 +1317,40 @@ end
 
 local function update_dynamic_accent(dt)
     local target = cfg.ACCENT_PRESETS[config.accent] or cfg.ACCENT_PRESETS.Blue
-    local ar, ag, ab = ui.step_accent(target, dt)
-    local colors = imgui.GetStyle().Colors
+    local ar, ag, ab = ui.step_accent(target, dt, config.ui_style)
+    local ap = ui.get_apple()
+    local style = imgui.GetStyle()
+    local colors = style.Colors
     local clr = imgui.Col
+
+    style.WindowRounding = ui.lerp(12.0, 18.0, ap)
+    style.ChildRounding  = ui.lerp(9.0, 14.0, ap)
+    style.FrameRounding  = ui.lerp(6.0, 9.0, ap)
+
+    colors[clr.ChildBg] = imgui.ImVec4(
+        ui.lerp(0.068, 0.115, ap),
+        ui.lerp(0.085, 0.115, ap),
+        ui.lerp(0.128, 0.132, ap),
+        ui.lerp(0.94, 0.88, ap)
+    )
+    colors[clr.Border] = imgui.ImVec4(
+        ui.lerp(0.18, 1.0, ap),
+        ui.lerp(0.22, 1.0, ap),
+        ui.lerp(0.32, 1.0, ap),
+        ui.lerp(0.55, 0.10, ap)
+    )
+    colors[clr.FrameBg] = imgui.ImVec4(
+        ui.lerp(0.10, 0.165, ap),
+        ui.lerp(0.125, 0.165, ap),
+        ui.lerp(0.185, 0.190, ap),
+        1.00
+    )
+    colors[clr.FrameBgHovered] = imgui.ImVec4(
+        ui.lerp(0.14, 0.21, ap),
+        ui.lerp(0.17, 0.21, ap),
+        ui.lerp(0.25, 0.24, ap),
+        1.00
+    )
 
     colors[clr.Button]           = imgui.ImVec4(ar, ag, ab, 0.85)
     colors[clr.ButtonHovered]    = imgui.ImVec4(math.min(1, ar + 0.08), math.min(1, ag + 0.08), math.min(1, ab + 0.08), 1.00)
@@ -1030,57 +1378,180 @@ local function calc_per_hour()
 end
 
 -- ============================================================================
--- 1. МИНИ-HUD СЛЕВА ВНИЗУ (КАК НА ВИДЕО)
+-- 1. ОБНОВЛЕННЫЙ МИНИ-HUD СЛЕВА ВНИЗУ (В ЕДИНОМ СТИЛЕ DEFAULT / APPLE)
 -- ============================================================================
 imgui.OnFrame(
     function() return config.show_hud end,
     function()
         local io = imgui.GetIO()
         local dt = io.DeltaTime
-        update_dynamic_accent(dt)
+        local ar, ag, ab = update_dynamic_accent(dt)
+        local ap = ui.get_apple()
 
         anim.pulse_glow = anim.pulse_glow + dt * 2.2 * anim.pulse_dir
         if anim.pulse_glow > 1.0 then anim.pulse_glow = 1.0; anim.pulse_dir = -1 end
         if anim.pulse_glow < 0.25 then anim.pulse_glow = 0.25; anim.pulse_dir = 1 end
 
         local sw, sh = io.DisplaySize.x, io.DisplaySize.y
-        imgui.SetNextWindowPos(imgui.ImVec2(14, sh - 108), imgui.Cond.Always)
-        imgui.SetNextWindowSize(imgui.ImVec2(220, 92), imgui.Cond.Always)
+        local hud_w, hud_h = 242.0, 92.0
+        imgui.SetNextWindowPos(imgui.ImVec2(14, sh - hud_h - 16), imgui.Cond.Always)
+        imgui.SetNextWindowSize(imgui.ImVec2(hud_w, hud_h), imgui.Cond.Always)
 
+        local no_bg = (imgui.WindowFlags and imgui.WindowFlags.NoBackground) or 128
         local flags = imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize +
                       imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollbar +
-                      imgui.WindowFlags.NoFocusOnAppearing
-        imgui.PushStyleVarFloat(imgui.StyleVar.WindowRounding, 8.0)
-        imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0.05, 0.065, 0.095, 0.86))
+                      imgui.WindowFlags.NoInputs + imgui.WindowFlags.NoFocusOnAppearing + no_bg
+        imgui.PushStyleVarFloat(imgui.StyleVar.WindowBorderSize, 0.0)
+        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(0, 0))
+        imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0, 0, 0, 0))
 
         if imgui.Begin("##SmiHudOverlay", nil, flags) then
+            local dl = imgui.GetWindowDrawList()
+            local wp = imgui.GetWindowPos()
+            local ws = imgui.GetWindowSize()
+
+            local rad = ui.lerp(12.0, 16.0, ap)
+            local bg_r = ui.lerp(0.045, 0.095, ap)
+            local bg_g = ui.lerp(0.055, 0.095, ap)
+            local bg_b = ui.lerp(0.082, 0.105, ap)
+            local brd_col = ap > 0.5
+                and ui.col32(1.0, 1.0, 1.0, 0.14)
+                or ui.col32(ar, ag, ab, 0.42)
+            ui.draw_smooth_box(
+                dl, wp, imgui.ImVec2(wp.x + ws.x, wp.y + ws.y),
+                rad,
+                ui.col32(bg_r, bg_g, bg_b, 0.90),
+                brd_col,
+                1.05,
+                nil,
+                0.0
+            )
+
+            -- Левая вертикальная полоса-индикатор статуса
+            local bar_col = not config.script_enabled
+                and ui.col32(0.55, 0.58, 0.65, 0.85)
+                or (config.auto_catch
+                    and ui.col32(0.20, 0.90, 0.50, anim.pulse_glow)
+                    or ui.col32(0.95, 0.36, 0.36, 0.90))
+            dl:AddRectFilled(
+                imgui.ImVec2(wp.x + 11, wp.y + 14),
+                imgui.ImVec2(wp.x + 14, wp.y + ws.y - 14),
+                bar_col,
+                2.0
+            )
+
+            local lx = wp.x + 23
+            local rx = wp.x + ws.x - 14
+            local lh = imgui.GetTextLineHeight()
+
+            -- Строка 1: Чистая прибыль + Доход/ч
             local per_hour = calc_per_hour()
-            local p_col = session.net_profit >= 0 and imgui.ImVec4(0.22, 0.88, 0.50, 1.0) or imgui.ImVec4(0.95, 0.35, 0.35, 1.0)
+            local prof_str = format_signed_money(session.net_profit)
+            local rate_str = format_per_hour(per_hour)
+            local p_col = session.net_profit >= 0
+                and ui.col32(0.24, 0.90, 0.52, 1.0)
+                or ui.col32(0.95, 0.36, 0.36, 1.0)
+            dl:AddText(imgui.ImVec2(lx, wp.y + 13), p_col, prof_str)
+            local rts = imgui.CalcTextSize(rate_str)
+            dl:AddText(imgui.ImVec2(rx - rts.x, wp.y + 13), ui.col32(ar, ag, ab, 0.95), rate_str)
 
-            imgui.TextColored(p_col, format_signed_money(session.net_profit))
-            imgui.SameLine(116)
-            imgui.TextDisabled(format_per_hour(per_hour))
+            -- Строка 2: Счетчики Ads и Cache
+            local ads_str = string.format("Ads: %d", session.published + session.rejected)
+            local cache_str = string.format("Cache: %d", cfg.count_cache())
+            local y2 = wp.y + 15 + lh + 6
+            dl:AddText(imgui.ImVec2(lx, y2), ui.col32(0.88, 0.91, 0.96, 0.95), ads_str)
+            local cts = imgui.CalcTextSize(cache_str)
+            dl:AddText(imgui.ImVec2(rx - cts.x, y2), ui.col32(0.56, 0.61, 0.70, 0.90), cache_str)
 
-            imgui.Text(string.format("Ads: %d", session.published + session.rejected))
-            imgui.SameLine(116)
-            imgui.TextDisabled(string.format("Cache: %d", cfg.count_cache()))
+            -- Тонкий разделитель
+            local sep_y = y2 + lh + 7
+            dl:AddLine(imgui.ImVec2(lx, sep_y), imgui.ImVec2(rx, sep_y), ui.col32(1.0, 1.0, 1.0, 0.08), 1.0)
 
-            imgui.Separator()
-            if not config.script_enabled then
-                imgui.TextColored(imgui.ImVec4(0.65, 0.68, 0.74, 0.95), u8"○ OFF")
-            elseif config.auto_catch then
-                imgui.TextColored(imgui.ImVec4(0.20, 0.92, 0.45, anim.pulse_glow), u8"● AUTO")
-            else
-                imgui.TextColored(imgui.ImVec4(0.92, 0.32, 0.32, 0.95), u8"○ MANUAL")
-            end
-            imgui.SameLine(116)
-            imgui.TextDisabled("[F3] Menu")
+            -- Строка 3: Режим и клавиша меню
+            local y3 = sep_y + 6
+            local st_dot_col = bar_col
+            local st_txt = (not config.script_enabled) and "OFF" or (config.auto_catch and "AUTO" or "MANUAL")
+            local st_txt_col = (not config.script_enabled)
+                and ui.col32(0.62, 0.65, 0.72, 0.95)
+                or (config.auto_catch and ui.col32(0.24, 0.92, 0.52, 1.0) or ui.col32(0.95, 0.40, 0.40, 0.95))
+            dl:AddCircleFilled(imgui.ImVec2(lx + 4, y3 + lh * 0.5), 3.2, st_dot_col, 14)
+            dl:AddText(imgui.ImVec2(lx + 12, y3), st_txt_col, st_txt)
+
+            local hint_str = u8"[F3] Меню"
+            local hts = imgui.CalcTextSize(hint_str)
+            dl:AddText(imgui.ImVec2(rx - hts.x, y3), ui.col32(0.52, 0.57, 0.66, 0.90), hint_str)
         end
         imgui.End()
         imgui.PopStyleColor()
-        imgui.PopStyleVar()
+        imgui.PopStyleVar(2)
     end
 ).HideCursor = true
+
+-- ============================================================================
+-- 1B. СПОКОЙНОЕ ЗАКРЫВАЕМОЕ ПРЕДУПРЕЖДЕНИЕ ОБ ОШИБКЕ API (НЕ МЕШАЕТ ИГРЕ)
+-- ============================================================================
+imgui.OnFrame(
+    function() return (state.api_warn_msg ~= nil) or (anim.warn_alpha > 0.01) end,
+    function()
+        local io = imgui.GetIO()
+        local dt = io.DeltaTime
+        local ar, ag, ab = update_dynamic_accent(dt)
+        local ap = ui.get_apple()
+
+        anim.warn_alpha = ui.damp(anim.warn_alpha, state.api_warn_msg and 1.0 or 0.0, 11.0, dt)
+        if anim.warn_alpha <= 0.01 and not state.api_warn_msg then return end
+
+        local sw, sh = io.DisplaySize.x, io.DisplaySize.y
+        local w_w, w_h = 370.0, 92.0
+        imgui.SetNextWindowPos(imgui.ImVec2(sw - w_w - 18, sh - w_h - 18), imgui.Cond.Always)
+        imgui.SetNextWindowSize(imgui.ImVec2(w_w, w_h), imgui.Cond.Always)
+
+        local no_bg = (imgui.WindowFlags and imgui.WindowFlags.NoBackground) or 128
+        local flags = imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize +
+                      imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollbar +
+                      imgui.WindowFlags.NoFocusOnAppearing + no_bg
+
+        imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, anim.warn_alpha)
+        imgui.PushStyleVarFloat(imgui.StyleVar.WindowBorderSize, 0.0)
+        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(14, 12))
+        imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0, 0, 0, 0))
+
+        if imgui.Begin("##NewsAIApiWarnToast", nil, flags) then
+            local dl = imgui.GetWindowDrawList()
+            local wp = imgui.GetWindowPos()
+            local ws = imgui.GetWindowSize()
+
+            local rad = ui.lerp(11.0, 15.0, ap)
+            ui.draw_smooth_box(
+                dl, wp, imgui.ImVec2(wp.x + ws.x, wp.y + ws.y),
+                rad,
+                ui.col32(0.06, 0.072, 0.098, 0.94),
+                ui.col32(0.75, 0.65, 0.42, 0.42),
+                1.05,
+                nil,
+                0.0
+            )
+
+            -- Спокойная янтарно-нейтральная точка и заголовок
+            local cy = wp.y + 20
+            dl:AddCircleFilled(imgui.ImVec2(wp.x + 18, cy), 4.0, ui.col32(0.88, 0.72, 0.38, 0.95), 16)
+            dl:AddText(imgui.ImVec2(wp.x + 28, wp.y + 12), ui.col32(0.95, 0.94, 0.90, 1.0), u8"Пауза AI — API не ответил")
+
+            imgui.SetCursorPos(imgui.ImVec2(ws.x - 32, 10))
+            if ui.icon_close_btn("warn_x", 20, { circle = true }) then
+                state.api_warn_msg = nil
+            end
+
+            imgui.SetCursorPos(imgui.ImVec2(14, 34))
+            imgui.PushTextWrapPos(w_w - 28)
+            imgui.TextColored(imgui.ImVec4(0.74, 0.78, 0.85, 1.0), "%s", u8(state.api_warn_msg or ""))
+            imgui.PopTextWrapPos()
+        end
+        imgui.End()
+        imgui.PopStyleColor()
+        imgui.PopStyleVar(3)
+    end
+)
 
 local function get_island_scale(io)
     local auto_sc = math.max(0.75, math.min(1.35, io.DisplaySize.y / 1080.0))
@@ -1258,11 +1729,11 @@ imgui.OnFrame(
                 wp,
                 imgui.ImVec2(wp.x + ws.x, wp.y + ws.y),
                 anim.island_round,
-                ui.col32(0.042, 0.052, 0.078, 0.96 * anim.popup_alpha),
-                ui.col32(ar, ag, ab, 0.62 * anim.popup_alpha),
+                ui.col32(0.042, 0.052, 0.078, 0.96),
+                ui.col32(ar, ag, ab, 0.62),
                 1.2,
                 { ar, ag, ab },
-                anim.popup_alpha
+                1.0
             )
 
             local avail_w = imgui.GetContentRegionAvail().x
@@ -1270,69 +1741,74 @@ imgui.OnFrame(
             local lh = imgui.GetTextLineHeight()
 
             -- Шапка островка с точным вертикальным центрированием
-            dl:AddCircleFilled(imgui.ImVec2(wp.x + pad_x + 4.5, hdr_y + 10.0), 4.0, ui.col32(ar, ag, ab, anim.popup_alpha), 20)
-            dl:AddText(imgui.ImVec2(wp.x + pad_x + 15.0, hdr_y + (20.0 - lh) * 0.5), ui.col32(0.94, 0.96, 1.0, anim.popup_alpha), u8("Объявление от " .. state.ad_author))
+            dl:AddCircleFilled(imgui.ImVec2(wp.x + pad_x + 4.5, hdr_y + 10.0), 4.0, ui.col32(ar, ag, ab, 1.0), 20)
+            dl:AddText(imgui.ImVec2(wp.x + pad_x + 15.0, hdr_y + (20.0 - lh) * 0.5), ui.col32(0.94, 0.96, 1.0, 1.0), u8("Объявление от " .. state.ad_author))
 
             local id_txt = string.format("#%d", state.dialog_id)
             local id_w = imgui.CalcTextSize(id_txt).x
-            dl:AddText(imgui.ImVec2(wp.x + ws.x - pad_x - 28.0 - id_w, hdr_y + (20.0 - lh) * 0.5), ui.col32(0.50, 0.55, 0.64, anim.popup_alpha), id_txt)
+            dl:AddText(imgui.ImVec2(wp.x + ws.x - pad_x - 28.0 - id_w, hdr_y + (20.0 - lh) * 0.5), ui.col32(0.50, 0.55, 0.64, 1.0), id_txt)
 
             imgui.SetCursorPosX(ws.x - pad_x - 22.0)
-            if ui.button("island_close", imgui.ImVec2(22, 20), "x", {
-                bg = { 0.16, 0.18, 0.24, 0.75 }, bg_hover = { 0.80, 0.24, 0.28, 1.0 },
-                border_col = { 0.80, 0.30, 0.32 }, rounding = 6.0, alpha = anim.popup_alpha
-            }) then
+            if ui.icon_close_btn("island_close", 21, { circle = false }) then
                 finish_ad_dialog()
             end
 
             imgui.Spacing()
 
             -- Исходный текст от игрока
-            imgui.BeginChild("##IslandRawBox", imgui.ImVec2(-1, math.max(38.0, 42.0 * sc)), true)
+            imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(10, 8))
+            imgui.BeginChild("##IslandRawBox", imgui.ImVec2(-1, math.max(40.0, 44.0 * sc)), true,
+                imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
             imgui.PushTextWrapPos(0.0)
             imgui.TextUnformatted(u8(state.ad_raw_text))
             imgui.PopTextWrapPos()
             imgui.EndChild()
+            imgui.PopStyleVar()
 
             imgui.Spacing()
 
-            -- ПЛАВНОЕ ПОЯВЛЕНИЕ РЕЗУЛЬТАТА В ПОЛЕ ВВОДА (можно срочно править на паузе)
+            -- ПЛАВНОЕ ПОЯВЛЕНИЕ РЕЗУЛЬТАТА В ПОЛЕ ВВОДА + КНОПКА ПЕРЕГЕНЕРАЦИИ
             if anim.result_fade > 0.03 then
                 imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, anim.popup_alpha * anim.result_fade)
                 imgui.TextDisabled(u8"Результат ИИ (доступно редактирование):")
-                imgui.PushItemWidth(-1)
+                local btn_sz = imgui.GetFrameHeight()
+                imgui.PushItemWidth(math.max(80.0, avail_w - btn_sz - 8.0))
                 if imgui.InputText("##IslandEditInput", ad_input_buf, 512) then
                     if state.auto_pub_active then state.auto_pub_paused = true end
                 end
                 imgui.PopItemWidth()
+                imgui.SameLine(0, 8)
+                if ui.icon_refresh_btn("island_regen", btn_sz, { tooltip = u8"Перегенерировать ответ AI (без кэша)" }) then
+                    start_ai_edit(state.ad_raw_text, true)
+                end
                 imgui.PopStyleVar()
             end
 
             -- АНИМИРОВАННЫЙ БЛОК ПРОГРУЗКИ (пока грузится — занимает место; при ответе уступает полю ввода)
             if state.is_loading and anim.loading_fade > 0.03 then
                 local bar_h = math.max(32.0, 36.0 * sc) * anim.loading_fade
-                ui.loading_bar("ad_loader", avail_w, bar_h, os.clock() - state.loading_start, anim.popup_alpha * anim.loading_fade)
+                ui.loading_bar("ad_loader", avail_w, bar_h, os.clock() - state.loading_start, anim.loading_fade)
                 imgui.Spacing()
             end
 
             -- 3 КНОПКИ (желтая пауза с обратным баром справа налево + Отправить / Отклонить)
             if anim.result_fade > 0.03 then
-                local a_btn = anim.popup_alpha * anim.result_fade
+                local a_res = anim.result_fade
 
                 if state.auto_pub_active then
                     local pause_lbl = state.auto_pub_paused
                         and string.format("Пауза — редактируйте текст (нажмите для запуска · %.1fs)", state.auto_pub_remaining)
                         or string.format("Нажмите, чтобы приостановить автопубликацию (%.1fs)", state.auto_pub_remaining)
                     if ui.countdown_pause_button("pause_autopub", avail_w, 34.0 * sc, u8(pause_lbl),
-                        state.auto_pub_remaining, config.auto_publish_delay, state.auto_pub_paused, a_btn) then
+                        state.auto_pub_remaining, config.auto_publish_delay, state.auto_pub_paused, a_res) then
                         state.auto_pub_paused = not state.auto_pub_paused
                     end
                     imgui.Spacing()
                 else
                     local st_col = is_reject_text(state.ad_ai_text)
-                        and imgui.ImVec4(0.95, 0.38, 0.38, a_btn)
-                        or imgui.ImVec4(0.25, 0.88, 0.50, a_btn)
-                    imgui.TextColored(st_col, "%s", u8("● " .. state.ad_status))
+                        and { 0.95, 0.38, 0.38, a_res }
+                        or { 0.25, 0.88, 0.50, a_res }
+                    ui.dot_label(u8(state.ad_status), st_col, true)
                     imgui.Spacing()
                 end
 
@@ -1340,7 +1816,7 @@ imgui.OnFrame(
                 if ui.button("popup_send", imgui.ImVec2(half_w, 34.0 * sc), u8"Отправить", {
                     bg = { ar, ag, ab, 0.90 },
                     bg_hover = { math.min(1, ar + 0.1), math.min(1, ag + 0.1), math.min(1, ab + 0.1), 1.0 },
-                    alpha = a_btn
+                    alpha = a_res
                 }) then
                     publish_or_reject_ad()
                 end
@@ -1350,21 +1826,15 @@ imgui.OnFrame(
                     bg = { 0.22, 0.16, 0.19, 0.95 },
                     bg_hover = { 0.82, 0.24, 0.28, 1.0 },
                     border_col = { 0.85, 0.30, 0.32 },
-                    alpha = a_btn
+                    alpha = a_res
                 }) then
-                    local cur = ffi.string(ad_input_buf)
-                    if is_reject_text(cur) then
-                        publish_or_reject_ad("Отказ ПРО")
-                    else
-                        publish_or_reject_ad("Отказ ПРО")
-                    end
+                    publish_or_reject_ad("Отказ ПРО")
                 end
             else
                 if ui.button("popup_cancel_wait", imgui.ImVec2(avail_w, 32.0 * sc), u8"Отклонить", {
                     bg = { 0.18, 0.16, 0.20, 0.90 },
                     bg_hover = { 0.78, 0.24, 0.28, 1.0 },
-                    border_col = { 0.80, 0.28, 0.30 },
-                    alpha = anim.popup_alpha
+                    border_col = { 0.80, 0.28, 0.30 }
                 }) then
                     publish_or_reject_ad("Отказ ПРО")
                 end
@@ -1378,38 +1848,137 @@ imgui.OnFrame(
 )
 
 -- ============================================================================
--- 3. ГЛАВНОЕ ОКНО (NEWSAI [F3])
+-- 3. ГЛАВНОЕ ОКНО (УНИКАЛЬНЫЙ ДИЗАЙН С ВЕРТИКАЛЬНЫМ САЙДБАРОМ, DEFAULT & APPLE)
 -- ============================================================================
+local NAV_ITEMS = {
+    { id = 1, icon = "workspace", label = "Workspace", sub = "Пульт управления, режимы и симулятор" },
+    { id = 2, icon = "cache",     label = "Cache",     sub = "База кэша и быстрый поиск" },
+    { id = 3, icon = "analytics", label = "Analytics", sub = "Доходы, живые графики и история" },
+    { id = 4, icon = "style",     label = "Style",     sub = "Оформление Default / Apple, цвета и HUD" },
+    { id = 5, icon = "config",    label = "Config",    sub = "Настройки, таймеры, Анти-Админ и AI" },
+    { id = 6, icon = "training",  label = "Training",  sub = "Автообучение и правки оператора" },
+    { id = 7, icon = "about",     label = "About",     sub = "Сведения о проекте и ссылки" }
+}
+
 imgui.OnFrame(
     function() return state.main_open[0] or anim.main_alpha > 0.01 end,
     function()
         local io = imgui.GetIO()
         local dt = io.DeltaTime
         local ar, ag, ab = update_dynamic_accent(dt)
+        local ap = ui.get_apple()
 
-        anim.main_alpha = ui.lerp(anim.main_alpha, state.main_open[0] and 1.0 or 0.0, dt * 11.0)
+        anim.main_alpha = ui.damp(anim.main_alpha, state.main_open[0] and 1.0 or 0.0, 12.5, dt)
+        anim.main_scale = ui.damp(anim.main_scale, state.main_open[0] and 1.0 or 0.94, 13.0, dt)
+
+        if state.main_tab ~= anim.prev_tab then
+            anim.prev_tab = state.main_tab
+            anim.tab_fade = 0.0
+            anim.tab_slide_y = 10.0
+        end
+        anim.tab_fade = ui.damp(anim.tab_fade, 1.0, 14.0, dt)
+        anim.tab_slide_y = ui.damp(anim.tab_slide_y, 0.0, 15.0, dt)
 
         local sw, sh = io.DisplaySize.x, io.DisplaySize.y
+        local win_w = 880.0 * anim.main_scale
+        local win_h = 540.0 * anim.main_scale
         imgui.SetNextWindowPos(imgui.ImVec2(sw * 0.5, sh * 0.5), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
-        imgui.SetNextWindowSize(imgui.ImVec2(840, 520), imgui.Cond.FirstUseEver)
+        imgui.SetNextWindowSize(imgui.ImVec2(win_w, win_h), imgui.Cond.Always)
+
+        local no_bg = (imgui.WindowFlags and imgui.WindowFlags.NoBackground) or 128
+        local win_flags = imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoCollapse +
+                          imgui.WindowFlags.NoResize + imgui.WindowFlags.NoScrollbar + no_bg
+
         imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, anim.main_alpha)
+        imgui.PushStyleVarFloat(imgui.StyleVar.WindowBorderSize, 0.0)
+        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(14, 14))
+        imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0, 0, 0, 0))
 
-        if imgui.Begin(u8"NewsAI v1.1.1 [F3]", state.main_open, imgui.WindowFlags.NoCollapse) then
-            ui.draw_snow(imgui.GetWindowPos(), imgui.GetWindowSize(), dt, config.snow_anim)
+        if imgui.Begin("##NewsAIMainWindow", state.main_open, win_flags) then
+            local dl = imgui.GetWindowDrawList()
+            local wp = imgui.GetWindowPos()
+            local ws = imgui.GetWindowSize()
 
-            -- Кастомная верхняя панель вкладок с плавно скользящей нижней полоской
-            state.main_tab = ui.tab_bar("main_tabs", { "Editor", "Cache", "Stats", "Visuals", "Settings", "Learn", "Info" }, state.main_tab)
-            imgui.SameLine(imgui.GetWindowWidth() - 95)
-            imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), "[F3] Menu")
+            -- Ультра-гладкий векторный корпус окна (ui.col32 автоматически учитывает Style.Alpha!)
+            local win_rad = ui.lerp(14.0, 20.0, ap)
+            local bg_r = ui.lerp(0.045, 0.095, ap)
+            local bg_g = ui.lerp(0.055, 0.095, ap)
+            local bg_b = ui.lerp(0.082, 0.105, ap)
+            local brd_col = ap > 0.5
+                and ui.col32(1.0, 1.0, 1.0, 0.14)
+                or ui.col32(ar, ag, ab, 0.45)
+            ui.draw_smooth_box(
+                dl, wp, imgui.ImVec2(wp.x + ws.x, wp.y + ws.y),
+                win_rad,
+                ui.col32(bg_r, bg_g, bg_b, 0.96),
+                brd_col,
+                1.2,
+                nil,
+                0.0
+            )
+
+            -- ЛЕВЫЙ ВЕРТИКАЛЬНЫЙ САЙДБАР
+            local sb_flags = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
+            imgui.BeginChild("##MainSidebar", imgui.ImVec2(190, 0), true, sb_flags)
+
+            -- Брендинг
+            imgui.SetCursorPosY(10)
+            imgui.SetCursorPosX(12)
+            ui.dot_label("NewsAI", { 0.95, 0.97, 1.0, 1.0 }, true, { ar, ag, ab, 1.0 })
+            imgui.SameLine(132)
+            imgui.TextDisabled("v1.2")
+            imgui.Spacing()
             imgui.Separator()
             imgui.Spacing()
 
+            -- Вертикальная навигация со скользящей капсулой
+            state.main_tab = ui.sidebar_nav("main_vnav", NAV_ITEMS, state.main_tab, imgui.GetContentRegionAvail().x, 36)
+
+            -- Нижняя карточка статуса в сайдбаре
+            imgui.SetCursorPosY(math.max(imgui.GetCursorPosY() + 8, imgui.GetWindowHeight() - 74))
+            imgui.Separator()
+            imgui.Spacing()
+            if not config.script_enabled then
+                ui.dot_label(u8"Скрипт: Выкл", { 0.60, 0.62, 0.68, 1.0 }, false)
+            elseif config.auto_catch then
+                ui.dot_label(u8"Режим: Auto", { 0.20, 0.92, 0.45, anim.pulse_glow }, true)
+            else
+                ui.dot_label(u8"Режим: Manual", { 0.95, 0.38, 0.38, 1.0 }, false)
+            end
+            imgui.TextDisabled("%s", get_active_model_name():sub(1, 21))
+            imgui.EndChild()
+
+            imgui.SameLine(0, 12)
+
+            -- ПРАВАЯ РАБОЧАЯ ОБЛАСТЬ С ПЛАВНЫМ ПЕРЕХОДОМ ВКЛАДОК
+            imgui.BeginChild("##MainContent", imgui.ImVec2(0, 0), false,
+                imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
+            local cur_nav = NAV_ITEMS[state.main_tab] or NAV_ITEMS[1]
+            local content_w = imgui.GetContentRegionAvail().x
+
+            -- Шапка активной вкладки + векторная кнопка закрытия справа (в Apple — красный кружок с крестиком при наведении)
+            imgui.SetCursorPos(imgui.ImVec2(14, 10))
+            imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8(cur_nav.label))
+            imgui.SameLine(0, 10)
+            imgui.TextDisabled(u8("· " .. cur_nav.sub))
+            imgui.SameLine(content_w - 30)
+            imgui.SetCursorPosY(8)
+            if ui.icon_close_btn("main_x", 22, { apple_traffic = true }) then
+                state.main_open[0] = false
+            end
+            imgui.SetCursorPosY(35)
+            imgui.Separator()
+
+            -- Плавное появление + лёгкий вертикальный слайд контента
+            imgui.SetCursorPosY(imgui.GetCursorPosY() + 4.0 + anim.tab_slide_y)
+            imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, anim.main_alpha * anim.tab_fade)
+
             -- ================================================================
-            -- ВКЛАДКА 1: EDITOR
+            -- ВКЛАДКА 1: WORKSPACE
             -- ================================================================
             if state.main_tab == 1 then
                 imgui.BeginChild("##EditorBox", imgui.ImVec2(-1, 0), true)
-                imgui.TextDisabled(u8"РЕЖИМ РАБОТЫ")
+                imgui.TextDisabled(u8"Режим работы")
                 local c_en, v_en = ui.toggle("ed_script_enabled", "Включить скрипт", config.script_enabled)
                 if c_en then
                     config.script_enabled = v_en
@@ -1422,19 +1991,14 @@ imgui.OnFrame(
                 local c1, v1 = ui.toggle("ed_catch", "Авто-редактирование + Ловля", config.auto_catch)
                 if c1 then config.auto_catch = v1; cfg.save() end
 
+                imgui.Spacing()
                 imgui.TextDisabled(u8"Режим автоловли:")
-                imgui.SameLine(180)
-                if ui.button("ed_mode_pickup", imgui.ImVec2(140, 26), u8"На пикапе (ALT)", {
-                    bg = (config.catch_mode == "pickup") and { ar, ag, ab, 0.90 } or { 0.12, 0.14, 0.20, 0.90 }
-                }) then
-                    config.catch_mode = "pickup"; cfg.save()
-                end
-                imgui.SameLine()
-                if ui.button("ed_mode_cmd", imgui.ImVec2(125, 26), u8"/newsredak", {
-                    bg = (config.catch_mode == "newsredak") and { ar, ag, ab, 0.90 } or { 0.12, 0.14, 0.20, 0.90 }
-                }) then
-                    config.catch_mode = "newsredak"; cfg.save()
-                end
+                local ch_cm, new_cm = ui.segmented("ed_catch_mode", {
+                    { id = "pickup", label = u8"На пикапе (ALT)" },
+                    { id = "newsredak", label = u8"Команда /newsredak" }
+                }, config.catch_mode, 28)
+                if ch_cm then config.catch_mode = new_cm; cfg.save() end
+                imgui.Spacing()
 
                 local cvip, vvip = ui.toggle("ed_vip", "Редактировать VIP объявления", config.catch_vip)
                 if cvip then config.catch_vip = vvip; cfg.save() end
@@ -1459,24 +2023,24 @@ imgui.OnFrame(
                 imgui.Separator()
                 imgui.Spacing()
 
-                imgui.TextDisabled(u8"СТАТУС СИСТЕМЫ")
+                imgui.TextDisabled(u8"Статус системы")
                 if config.script_enabled then
-                    imgui.TextColored(imgui.ImVec4(0.20, 0.92, 0.45, anim.pulse_glow), u8"● Асинхронный AI Worker активен (effil)")
+                    ui.dot_label(u8"Асинхронный AI Worker активен", { 0.20, 0.92, 0.45, anim.pulse_glow }, true)
                 else
-                    imgui.TextColored(imgui.ImVec4(0.92, 0.32, 0.32, 0.95), u8"● Скрипт выключен")
+                    ui.dot_label(u8"Скрипт выключен", { 0.92, 0.32, 0.32, 0.95 }, false)
                 end
 
                 imgui.Spacing()
                 imgui.Separator()
                 imgui.Spacing()
 
-                imgui.TextDisabled(u8"ИНФОРМАЦИЯ СЕССИИ")
+                imgui.TextDisabled(u8"Информация сессии")
                 imgui.Text(u8"В кэше:");           imgui.SameLine(180); imgui.Text(string.format("%d записей", cfg.count_cache()))
                 imgui.Text(u8"Опубликовано:");     imgui.SameLine(180); imgui.Text(tostring(session.published))
                 imgui.Text(u8"Отклонено:");        imgui.SameLine(180); imgui.Text(tostring(session.rejected))
                 imgui.Text(u8"Время сессии:");     imgui.SameLine(180); imgui.Text(format_duration(os.time() - session.start_time))
-                imgui.Text(u8"Активная модель:");  imgui.SameLine(180); imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), "%s", config.model)
-                imgui.Text(u8"Последний ответ:");  imgui.SameLine(180); imgui.TextUnformatted(state.ai_worker_state)
+                imgui.Text(u8"Активная модель:");  imgui.SameLine(180); imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), "%s", get_active_model_name())
+                imgui.Text(u8"Последний ответ:");  imgui.SameLine(180); imgui.TextUnformatted(u8(state.ai_worker_state))
 
                 imgui.Spacing()
                 imgui.Separator()
@@ -1505,15 +2069,32 @@ imgui.OnFrame(
             -- ВКЛАДКА 2: CACHE
             -- ================================================================
             elseif state.main_tab == 2 then
-                imgui.TextDisabled(u8"УПРАВЛЕНИЕ КЭШЕМ")
-                if ui.button("cache_clear", imgui.ImVec2(140, 30), u8"Очистить кэш", {
-                    bg = { 0.78, 0.22, 0.25, 0.90 }, bg_hover = { 0.90, 0.28, 0.30, 1.0 }, border_col = { 0.90, 0.3, 0.3 }
+                local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
+                imgui.BeginChild("##CacheWrap", imgui.ImVec2(-1, 0), true, no_sb)
+                imgui.TextDisabled(u8("Управление кэшем (" .. tostring(cfg.count_cache()) .. " записей)"))
+                imgui.Spacing()
+
+                local now_cc = os.clock()
+                local confirm_cc = now_cc < (state.confirm_cache_tab_until or 0)
+                local clr_cc_lbl = confirm_cc
+                    and string.format("Подтвердить очистку (%ds)", math.ceil(state.confirm_cache_tab_until - now_cc))
+                    or "Очистить кэш"
+                if ui.button("cache_clear", imgui.ImVec2(confirm_cc and 205 or 145, 30), u8(clr_cc_lbl), {
+                    bg = confirm_cc and { 0.85, 0.22, 0.22, 0.95 } or { 0.72, 0.22, 0.25, 0.88 },
+                    bg_hover = { 0.90, 0.28, 0.30, 1.0 },
+                    border_col = { 0.9, 0.3, 0.3 }
                 }) then
-                    config.cache = {}
-                    cfg.save()
+                    if confirm_cc then
+                        config.cache = {}
+                        state.confirm_cache_tab_until = 0.0
+                        cfg.save()
+                        notify_chat(true, 0x22C55E, "[NewsAI] Кэш очищен.")
+                    else
+                        state.confirm_cache_tab_until = now_cc + 5.0
+                    end
                 end
                 imgui.SameLine()
-                if ui.button("cache_save", imgui.ImVec2(130, 30), u8"Сохранить", {
+                if ui.button("cache_save", imgui.ImVec2(140, 30), u8"Сохранить", {
                     bg = { 0.16, 0.68, 0.40, 0.90 }, bg_hover = { 0.20, 0.80, 0.48, 1.0 }, border_col = { 0.20, 0.85, 0.50 }
                 }) then
                     cfg.save()
@@ -1530,28 +2111,50 @@ imgui.OnFrame(
                 imgui.BeginChild("##CacheList", imgui.ImVec2(-1, 0), true)
                 local shown = 0
                 local to_delete = nil
+                local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
+                local list_w = math.max(200.0, imgui.GetContentRegionAvail().x - 24.0)
+                local wrap_k_w = math.max(120.0, list_w - 64.0)
+                local wrap_v_w = math.max(120.0, list_w - 34.0)
+                local lh = imgui.GetTextLineHeight()
+
                 for k, v in pairs(config.cache) do
                     if filter == "" or k:find(filter, 1, true) or v:lower():find(filter, 1, true) then
                         shown = shown + 1
-                        imgui.BeginChild("##CacheItem_" .. shown, imgui.ImVec2(-1, 56), true)
-                        imgui.TextDisabled("%s", u8(k))
-                        imgui.SameLine(imgui.GetContentRegionAvail().x - 26)
-                        if ui.button("cdel_" .. shown, imgui.ImVec2(24, 22), "x", {
-                            bg = { 0.72, 0.20, 0.24, 0.85 }, bg_hover = { 0.92, 0.26, 0.30, 1.0 }, border_col = { 0.9, 0.3, 0.3 }
-                        }) then
+                        local ku8 = u8(k)
+                        local vu8 = u8(v)
+                        local lines_k = math.max(1, math.ceil((imgui.CalcTextSize(ku8).x + 8.0) / wrap_k_w))
+                        local lines_v = math.max(1, math.ceil((imgui.CalcTextSize(vu8).x + 8.0) / wrap_v_w))
+                        local card_h = math.max(66, 32 + (lines_k + lines_v) * (lh + 2.0))
+
+                        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(12, 9))
+                        imgui.BeginChild("##CacheItem_" .. shown, imgui.ImVec2(-1, card_h), true, no_sb)
+                        local cw_in = imgui.GetContentRegionAvail().x
+                        imgui.PushTextWrapPos(cw_in - 30.0)
+                        imgui.TextDisabled("%s", ku8)
+                        imgui.PopTextWrapPos()
+
+                        imgui.SameLine(math.max(20.0, cw_in - 22.0))
+                        if ui.icon_close_btn("cdel_" .. shown, 20, { circle = true }) then
                             to_delete = k
                         end
-                        imgui.TextColored(imgui.ImVec4(0.25, 0.88, 0.50, 1.0), "%s", u8(v))
+
+                        imgui.Spacing()
+                        imgui.PushTextWrapPos(cw_in - 4.0)
+                        imgui.TextColored(imgui.ImVec4(0.28, 0.90, 0.54, 1.0), "%s", vu8)
+                        imgui.PopTextWrapPos()
                         imgui.EndChild()
+                        imgui.PopStyleVar()
+                        imgui.Spacing()
                         if shown >= 80 then break end
                     end
                 end
                 if to_delete then config.cache[to_delete] = nil; cfg.save() end
                 if shown == 0 then imgui.TextDisabled(u8"Кэш пуст или ничего не найдено.") end
-                imgui.EndChild()
+                imgui.EndChild() -- ##CacheList
+                imgui.EndChild() -- ##CacheWrap
 
             -- ================================================================
-            -- ВКЛАДКА 3: STATS
+            -- ВКЛАДКА 3: ANALYTICS
             -- ================================================================
             elseif state.main_tab == 3 then
                 local days = cfg.get_available_days()
@@ -1560,29 +2163,36 @@ imgui.OnFrame(
                     state.stats_day_idx = num_days
                 end
 
-                imgui.BeginChild("##StatsWrap", imgui.ImVec2(-1, 0), false)
+                local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
+                imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(12, 10))
+                imgui.BeginChild("##StatsWrap", imgui.ImVec2(-1, 0), true, no_sb)
                 local cur_day_meta = days[state.stats_day_idx] or { key = cfg.get_today_key(), label = "Сегодня" }
                 local day_data = cfg.ensure_day(cur_day_meta.key)
 
-                imgui.TextDisabled(u8("СТАТИСТИКА · " .. cur_day_meta.label))
-                imgui.SameLine(imgui.GetContentRegionAvail().x - 285)
-                day_slider_buf[0] = state.stats_day_idx
-                imgui.PushItemWidth(285)
+                imgui.TextDisabled(u8("Статистика · " .. cur_day_meta.label))
                 if num_days <= 1 then
-                    imgui.SliderInt("##StatsDaySlider", day_slider_buf, 1, 1, u8(cur_day_meta.label .. " (нет истории)"))
+                    imgui.SameLine(imgui.GetContentRegionAvail().x - 210)
+                    ui.button("stats_day_only", imgui.ImVec2(210, 24), u8(cur_day_meta.label), {
+                        bg = { 0.12, 0.14, 0.20, 0.90 }, border_alpha = 0.25
+                    })
                 else
-                    if imgui.SliderInt("##StatsDaySlider", day_slider_buf, 1, num_days, u8(cur_day_meta.label)) then
-                        state.stats_day_idx = math.max(1, math.min(num_days, day_slider_buf[0]))
+                    imgui.SameLine(imgui.GetContentRegionAvail().x - 295)
+                    imgui.PushItemWidth(295)
+                    local ch_d, new_d = ui.slider_int("stats_day_sld", u8(cur_day_meta.label), state.stats_day_idx, 1, num_days, "%d", 1)
+                    if ch_d then
+                        state.stats_day_idx = math.max(1, math.min(num_days, new_d))
                     end
+                    imgui.PopItemWidth()
                 end
-                imgui.PopItemWidth()
 
                 local cw = (imgui.GetContentRegionAvail().x - 24) / 4
                 local function StatCard(lbl, val, col)
-                    imgui.BeginChild("##Stat_" .. lbl, imgui.ImVec2(cw, 56), true)
+                    imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(10, 8))
+                    imgui.BeginChild("##Stat_" .. lbl, imgui.ImVec2(cw, 58), true, no_sb)
                     imgui.TextDisabled("%s", u8(lbl))
                     imgui.TextColored(col, "%s", u8(val))
                     imgui.EndChild()
+                    imgui.PopStyleVar()
                 end
                 StatCard("Опубликовано", tostring(day_data.published), imgui.ImVec4(0.25, 0.88, 0.50, 1.0))
                 imgui.SameLine()
@@ -1595,7 +2205,10 @@ imgui.OnFrame(
 
                 local function fmt_axis(v)
                     v = math.floor(v or 0)
-                    if v >= 1000000 then return string.format("$%.1fM", v / 1000000):gsub("%.0M", "M") end
+                    if v >= 1000000 then
+                        local s = string.format("$%.1fM", v / 1000000):gsub("%.0M", "M")
+                        return s
+                    end
                     if v >= 1000 then return string.format("$%.0fK", v / 1000) end
                     return "$" .. tostring(v)
                 end
@@ -1619,9 +2232,10 @@ imgui.OnFrame(
                 local disp_min_max = math.max(1.0, anim.min_max)
 
                 imgui.Spacing()
-                imgui.TextDisabled(u8(string.format("ДОХОД ЗА 60 МИНУТ (LIVE) · Сумма: %s · Пик: %s/мин",
+                imgui.TextDisabled(u8(string.format("Доход за 60 минут (Live) · Сумма: %s · Пик: %s/мин",
                     format_signed_money(sum_60m), format_money(peak_60m))))
-                imgui.BeginChild("##Graph60", imgui.ImVec2(-1, 108), true)
+                imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(10, 8))
+                imgui.BeginChild("##Graph60", imgui.ImVec2(-1, 96), true, no_sb)
                 local draw = imgui.GetWindowDrawList()
                 local gp = imgui.GetCursorScreenPos()
                 local gs = imgui.GetContentRegionAvail()
@@ -1652,9 +2266,8 @@ imgui.OnFrame(
                     local x2 = math.max(x1 + 1.5, gx0 + i * bar_step - 1.5)
                     local y1 = gy1 - bh
                     local is_hov = (hovered_60 == i)
-                    local col_top = is_hov and ui.col32(1.0, 1.0, 1.0, 0.95) or ui.col32(ar, ag, ab, 0.95)
-                    local col_bot = ui.col32(ar, ag, ab, is_hov and 0.85 or 0.38)
-                    draw:AddRectFilledMultiColor(imgui.ImVec2(x1, y1), imgui.ImVec2(x2, gy1), col_top, col_top, col_bot, col_bot)
+                    local bar_col = is_hov and ui.col32(1.0, 1.0, 1.0, 0.95) or ui.col32(ar, ag, ab, 0.92)
+                    draw:AddRectFilled(imgui.ImVec2(x1, y1), imgui.ImVec2(x2, gy1), bar_col, 2.0)
                     if is_hov then
                         local cx = (x1 + x2) * 0.5
                         draw:AddLine(imgui.ImVec2(cx, gy0), imgui.ImVec2(cx, gy1), ui.col32(1.0, 1.0, 1.0, 0.35), 1.0)
@@ -1675,6 +2288,7 @@ imgui.OnFrame(
                     imgui.EndTooltip()
                 end
                 imgui.EndChild()
+                imgui.PopStyleVar()
 
                 -- 2. График по часам (24ч) для выбранного дня
                 local target_hour_max = 1
@@ -1690,9 +2304,10 @@ imgui.OnFrame(
                 local disp_hour_max = math.max(1.0, anim.hour_max)
 
                 imgui.Spacing()
-                imgui.TextDisabled(u8(string.format("ВЫРУЧКА ПО ЧАСАМ (24Ч) · За день: %s · Пик: %02d:00 (%s)",
+                imgui.TextDisabled(u8(string.format("Выручка по часам (24 ч) · За день: %s · Пик: %02d:00 (%s)",
                     format_signed_money(day_sum), peak_h_idx, format_money(peak_h_val))))
-                imgui.BeginChild("##Graph24", imgui.ImVec2(-1, 114), true)
+                imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(10, 8))
+                imgui.BeginChild("##Graph24", imgui.ImVec2(-1, 102), true, no_sb)
                 local draw2 = imgui.GetWindowDrawList()
                 local gp2 = imgui.GetCursorScreenPos()
                 local gs2 = imgui.GetContentRegionAvail()
@@ -1716,11 +2331,22 @@ imgui.OnFrame(
                     pts[h + 1] = imgui.ImVec2(gx2 + h * step_x, gy21 - frac * gh2)
                 end
 
-                local area_top = ui.col32(ar, ag, ab, 0.28)
-                local area_bot = ui.col32(ar, ag, ab, 0.02)
+                local area_col = ui.col32(ar, ag, ab, 0.16)
                 for h = 1, 23 do
                     local p1, p2 = pts[h], pts[h + 1]
-                    draw2:AddQuadFilled(p1, p2, imgui.ImVec2(p2.x, gy21), imgui.ImVec2(p1.x, gy21), area_top)
+                    if p1.y < gy21 - 1.0 or p2.y < gy21 - 1.0 then
+                        local seg_steps = 4
+                        for s = 0, seg_steps - 1 do
+                            local t0 = s / seg_steps
+                            local t1 = (s + 1) / seg_steps
+                            local sx1 = p1.x + (p2.x - p1.x) * t0
+                            local sx2 = p1.x + (p2.x - p1.x) * t1
+                            local sy = p1.y + (p2.y - p1.y) * ((t0 + t1) * 0.5)
+                            if sy < gy21 - 0.5 then
+                                draw2:AddRectFilled(imgui.ImVec2(sx1, sy), imgui.ImVec2(sx2, gy21), area_col, 0.0)
+                            end
+                        end
+                    end
                 end
 
                 local line_col = ui.col32(ar, ag, ab, 1.0)
@@ -1758,6 +2384,7 @@ imgui.OnFrame(
                     imgui.EndTooltip()
                 end
                 imgui.EndChild()
+                imgui.PopStyleVar()
 
                 imgui.Spacing()
                 if ui.button("stats_reset", imgui.ImVec2(210, 30), u8"Сбросить статистику сегодня", {
@@ -1774,73 +2401,67 @@ imgui.OnFrame(
                     cfg.save_stats()
                 end
                 imgui.EndChild()
+                imgui.PopStyleVar() -- StatsWrap WindowPadding
 
             -- ================================================================
-            -- ВКЛАДКА 4: VISUALS & HUD
+            -- ВКЛАДКА 4: STYLE & HUD (DEFAULT И APPLE)
             -- ================================================================
             elseif state.main_tab == 4 then
                 imgui.BeginChild("##VisualsBox", imgui.ImVec2(-1, 0), true)
-                imgui.TextDisabled(u8"ВИЗУАЛЬНЫЕ НАСТРОЙКИ")
-                local cs, vs = ui.toggle("vis_snow", "Анимация снега", config.snow_anim)
-                if cs then config.snow_anim = vs; cfg.save() end
-
+                imgui.TextDisabled(u8"Стиль интерфейса")
+                local ch_st, new_st = ui.segmented("ui_style_seg", {
+                    { id = "Default", label = "Default" },
+                    { id = "Apple",   label = "Apple" }
+                }, config.ui_style or "Default", 32)
+                if ch_st then
+                    config.ui_style = new_st
+                    cfg.save()
+                end
                 imgui.Spacing()
-                imgui.TextDisabled(u8"ЦВЕТА ИНТЕРФЕЙСА (ПЛАВНАЯ СМЕНА АКЦЕНТА)")
+
+                imgui.TextDisabled(u8"Цвета акцента")
                 imgui.Spacing()
                 for i, pname in ipairs(cfg.ACCENT_ORDER) do
                     local c = cfg.ACCENT_PRESETS[pname]
-                    if ui.button("preset_" .. pname, imgui.ImVec2(98, 32), pname, {
-                        bg = { c[1], c[2], c[3], 0.85 },
-                        bg_hover = { math.min(1, c[1] + 0.1), math.min(1, c[2] + 0.1), math.min(1, c[3] + 0.1), 1.0 },
-                        border_col = { c[1], c[2], c[3] },
-                        border_alpha = (config.accent == pname) and 1.0 or 0.30
-                    }) then
+                    if ui.color_circle("preset_" .. pname, 13.0, c, config.accent == pname, pname) then
                         config.accent = pname
                         cfg.save()
                     end
-                    if i < #cfg.ACCENT_ORDER then imgui.SameLine() end
+                    if i < #cfg.ACCENT_ORDER then imgui.SameLine(0, 10) end
                 end
 
                 imgui.Spacing()
                 imgui.Separator()
                 imgui.Spacing()
-                imgui.TextDisabled(u8"РЕДАКТОР ОСТРОВКА И HUD")
-                imgui.Spacing()
+                imgui.TextDisabled(u8"Островок и мини-HUD")
 
-                local c_isl, v_isl = ui.toggle("s_island", "Показывать островок всегда", config.island_always_show)
+                local c_isl, v_isl = ui.toggle("s_island", "Показывать Островок всегда", config.island_always_show)
                 if c_isl then config.island_always_show = v_isl; cfg.save() end
 
                 local cur_mode = config.island_display_mode or (config.island_show_profit and "profit" or "off")
-                imgui.Text(u8"В островке справа:")
+                imgui.Text(u8"Метрика справа в Островке:")
                 imgui.SameLine(0, 8)
-                ui.info_badge("isl_profit_hint", u8"Выберите, что показывать справа в островке в режиме покоя: чистую прибыль, доход в час (3M$/h), счётчик объявлений или скрыть.")
-                local modes = {
-                    { id = "profit",   label = "Прибыль",    w = 96 },
-                    { id = "per_hour", label = "Доход/час",  w = 108 },
-                    { id = "ads",      label = "Объявления", w = 116 },
-                    { id = "off",      label = "Скрыть",     w = 86 }
-                }
-                for idx, m in ipairs(modes) do
-                    if idx > 1 then imgui.SameLine() end
-                    if ui.button("isl_mode_" .. m.id, imgui.ImVec2(m.w, 26), u8(m.label), {
-                        bg = (cur_mode == m.id) and { ar, ag, ab, 0.90 } or { 0.12, 0.14, 0.20, 0.90 }
-                    }) then
-                        config.island_display_mode = m.id
-                        config.island_show_profit = (m.id ~= "off")
-                        cfg.save()
-                    end
+                ui.info_badge("isl_profit_hint", u8"Выберите, что показывать справа в Островке в режиме покоя: чистую прибыль, доход в час (3M$/h), счётчик объявлений или скрыть.")
+                local ch_m, new_m = ui.segmented("isl_mode_seg", {
+                    { id = "profit",   label = u8"Прибыль" },
+                    { id = "per_hour", label = u8"Доход/ч" },
+                    { id = "ads",      label = u8"Объявы" },
+                    { id = "off",      label = u8"Скрыть" }
+                }, cur_mode, 28)
+                if ch_m then
+                    config.island_display_mode = new_m
+                    config.island_show_profit = (new_m ~= "off")
+                    cfg.save()
                 end
 
                 imgui.Spacing()
-                island_scale_buf[0] = config.island_scale or 1.0
-                imgui.PushItemWidth(imgui.GetContentRegionAvail().x - 105)
-                if imgui.SliderFloat("##IslandScaleSlider", island_scale_buf, 0.75, 1.45, u8"Масштаб островка: %.2fx") then
-                    config.island_scale = island_scale_buf[0]
-                    cfg.save()
+                local ch_sc, new_sc, rel_sc = ui.slider_float("isl_scale_sld", u8"Масштаб Островка", config.island_scale or 1.0, 0.75, 1.45, "%.2fx", 0.05)
+                if ch_sc then
+                    config.island_scale = new_sc
+                    island_scale_buf[0] = new_sc
                 end
-                imgui.PopItemWidth()
-                imgui.SameLine()
-                if ui.button("reset_isl_scale", imgui.ImVec2(95, 24), u8"Сброс (1.0x)") then
+                if rel_sc then cfg.save() end
+                if ui.button("reset_isl_scale", imgui.ImVec2(140, 24), u8"Сбросить (1.0x)") then
                     config.island_scale = 1.0
                     island_scale_buf[0] = 1.0
                     cfg.save()
@@ -1855,14 +2476,18 @@ imgui.OnFrame(
                 imgui.EndChild()
 
             -- ================================================================
-            -- ВКЛАДКА 5: SETTINGS
+            -- ВКЛАДКА 5: CONFIG
             -- ================================================================
             elseif state.main_tab == 5 then
-                imgui.BeginChild("##SettingsSide", imgui.ImVec2(175, 0), true)
+                imgui.BeginChild("##SettingsSide", imgui.ImVec2(175, 0), true,
+                    imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
                 if ui.button("set_save_all", imgui.ImVec2(152, 32), u8"Сохранить всё", {
                     bg = { 0.16, 0.68, 0.40, 0.90 }, bg_hover = { 0.22, 0.80, 0.48, 1.0 }, border_col = { 0.2, 0.85, 0.5 }
                 }) then
                     config.api_key = ffi.string(api_key_buf)
+                    config.openai_api_key = ffi.string(openai_key_buf)
+                    config.openai_custom_url = ffi.string(openai_url_buf)
+                    config.openai_model = ffi.string(openai_model_buf)
                     config.proxy_addr = ffi.string(proxy_buf)
                     config.system_prompt = ffi.string(prompt_buf)
                     http.set_proxy(config.proxy_enabled, config.proxy_addr)
@@ -1875,12 +2500,16 @@ imgui.OnFrame(
                     cfg.reset_all()
                     config = cfg.data
                     safe_str_copy(api_key_buf, 256, config.api_key or "")
+                    safe_str_copy(openai_key_buf, 256, config.openai_api_key or "")
+                    safe_str_copy(openai_url_buf, 256, config.openai_custom_url or "")
+                    safe_str_copy(openai_model_buf, 128, config.openai_model or "gpt-4o-mini")
                     safe_str_copy(proxy_buf, 256, config.proxy_addr or "")
                     safe_str_copy(prompt_buf, 32768, config.system_prompt or cfg.DEFAULT_PRO_PROMPT)
                     delay_buf[0] = config.auto_publish_delay or 3.0
                     catch_delay_buf[0] = config.catch_delay_ms or 250
                     poll_interval_buf[0] = config.auto_poll_interval or 700
                     island_scale_buf[0] = config.island_scale or 1.0
+                    anti_admin_delay_buf[0] = config.anti_admin_delay_ms or 150
                     http.set_proxy(config.proxy_enabled, config.proxy_addr)
                     notify_chat(true, 0x3B82F6, "[NewsAI] Настройки сброшены по умолчанию.")
                 end
@@ -1910,20 +2539,16 @@ imgui.OnFrame(
                 imgui.Separator()
                 imgui.Spacing()
 
-                local s_tabs = { "Общее", "Таймеры", "Оповещения", "AI" }
+                local s_tabs = { u8"Общее", u8"Таймеры", u8"Оповещения", u8"AI" }
                 if state.settings_tab > #s_tabs then state.settings_tab = #s_tabs end
-                for i, st in ipairs(s_tabs) do
-                    if ui.side_tab("set_tab_" .. i, u8(st), state.settings_tab == i) then
-                        state.settings_tab = i
-                    end
-                end
+                state.settings_tab = ui.side_tabs_group("cfg_sub_tabs", s_tabs, state.settings_tab, imgui.GetContentRegionAvail().x, 34)
                 imgui.EndChild()
 
                 imgui.SameLine()
                 imgui.BeginChild("##SettingsMain", imgui.ImVec2(0, 0), true)
 
                 if state.settings_tab == 1 then
-                    imgui.TextDisabled(u8"ОБЩИЕ НАСТРОЙКИ")
+                    imgui.TextDisabled(u8"Общие настройки")
                     local c_en, v_en = ui.toggle("s_script_enabled", "Включить скрипт", config.script_enabled)
                     if c_en then
                         config.script_enabled = v_en
@@ -1937,18 +2562,12 @@ imgui.OnFrame(
                     if c1 then config.auto_catch = v1; cfg.save() end
 
                     imgui.Text(u8"Режим автоловли:")
-                    imgui.SameLine(155)
-                    if ui.button("s_mode_pickup", imgui.ImVec2(145, 26), u8"На пикапе (ALT)", {
-                        bg = (config.catch_mode == "pickup") and { ar, ag, ab, 0.90 } or { 0.12, 0.14, 0.20, 0.90 }
-                    }) then
-                        config.catch_mode = "pickup"; cfg.save()
-                    end
-                    imgui.SameLine()
-                    if ui.button("s_mode_cmd", imgui.ImVec2(125, 26), u8"/newsredak", {
-                        bg = (config.catch_mode == "newsredak") and { ar, ag, ab, 0.90 } or { 0.12, 0.14, 0.20, 0.90 }
-                    }) then
-                        config.catch_mode = "newsredak"; cfg.save()
-                    end
+                    local ch_scm, new_scm = ui.segmented("s_catch_mode_seg", {
+                        { id = "pickup", label = u8"На пикапе (ALT)" },
+                        { id = "newsredak", label = u8"Команда /newsredak" }
+                    }, config.catch_mode, 28)
+                    if ch_scm then config.catch_mode = new_scm; cfg.save() end
+                    imgui.Spacing()
 
                     local cvip, vvip = ui.toggle("s_vip", "Редактировать VIP объявления", config.catch_vip)
                     if cvip then config.catch_vip = vvip; cfg.save() end
@@ -1968,54 +2587,158 @@ imgui.OnFrame(
                     local c3, v3 = ui.toggle("s_autopub", "Автопубликация по таймеру (с кнопкой паузы)", config.auto_publish)
                     if c3 then config.auto_publish = v3; cfg.save() end
 
+                    imgui.Spacing()
+                    imgui.Separator()
+                    imgui.Spacing()
+                    imgui.TextDisabled(u8"Анти-Админ режим")
+                    local c_aa, v_aa = ui.toggle("s_anti_admin", "Включить Анти-Админ режим", config.anti_admin_enabled)
+                    if c_aa then
+                        config.anti_admin_enabled = v_aa
+                        state.anti_admin_triggered = false
+                        cfg.save()
+                    end
+                    imgui.SameLine(0, 8)
+                    ui.info_badge("aa_hint", u8"Отслеживает вопросы администратора в чате и диалогах (\"Вы тут? Ответ в /b\").\n- Простой выход (/q): обычный выход в логах.\n- Намеренный краш: жесткое падение клиента без пакета выхода -> сервер и админы фиксируют Краш / Таймаут.\n- Отключение без перезахода: разрывает сессию с сервером, оставляя GTA открытой.")
+
+                    imgui.Text(u8"Действие при проверке:")
+                    local ch_aa, new_aa = ui.segmented("s_aa_mode_seg", {
+                        { id = "quit",       label = u8"Выход (/q)" },
+                        { id = "crash",      label = u8"Намеренный краш" },
+                        { id = "disconnect", label = u8"Отключение" }
+                    }, config.anti_admin_mode or "quit", 28)
+                    if ch_aa then config.anti_admin_mode = new_aa; cfg.save() end
+
                 elseif state.settings_tab == 2 then
-                    imgui.TextDisabled(u8"ТАЙМЕРЫ И ЗАДЕРЖКИ")
-                    delay_buf[0] = config.auto_publish_delay
-                    if imgui.SliderFloat(u8"Время до автопубликации (сек)", delay_buf, 0.5, 10.0, "%.1f") then
-                        config.auto_publish_delay = delay_buf[0]
+                    imgui.TextDisabled(u8"Таймеры и задержки")
+                    imgui.Spacing()
+                    local c_d1, v_d1, rel_d1 = ui.slider_float("sld_autopub", u8"Время до автопубликации (сек)", config.auto_publish_delay or 3.0, 0.5, 10.0, "%.1f с", 0.5)
+                    if c_d1 then
+                        config.auto_publish_delay = v_d1
+                        delay_buf[0] = v_d1
+                        if state.auto_pub_active and state.auto_pub_remaining > v_d1 then
+                            state.auto_pub_remaining = v_d1
+                        end
                     end
-                    catch_delay_buf[0] = config.catch_delay_ms
-                    if imgui.SliderInt(u8"Задержка выбора из списка (мс)", catch_delay_buf, 0, 1500) then
-                        config.catch_delay_ms = catch_delay_buf[0]
+                    if rel_d1 then cfg.save() end
+                    imgui.Spacing()
+                    local c_d2, v_d2, rel_d2 = ui.slider_int("sld_catch", u8"Задержка выбора из списка (мс)", config.catch_delay_ms or 250, 0, 1500, "%d мс", 50)
+                    if c_d2 then
+                        config.catch_delay_ms = v_d2
+                        catch_delay_buf[0] = v_d2
                     end
-                    poll_interval_buf[0] = config.auto_poll_interval or 700
-                    if imgui.SliderInt(u8"Интервал авто-нажатия ALT /newsredak (мс)", poll_interval_buf, 350, 3000) then
-                        config.auto_poll_interval = poll_interval_buf[0]
+                    if rel_d2 then cfg.save() end
+                    imgui.Spacing()
+                    local c_d3, v_d3, rel_d3 = ui.slider_int("sld_poll", u8"Интервал авто-нажатия ALT /newsredak (мс)", config.auto_poll_interval or 700, 350, 3000, "%d мс", 50)
+                    if c_d3 then
+                        config.auto_poll_interval = v_d3
+                        poll_interval_buf[0] = v_d3
+                        if state.last_poll_at > 0 then
+                            state.next_poll_at = state.last_poll_at + (v_d3 / 1000.0)
+                        else
+                            state.next_poll_at = 0.0
+                        end
                     end
+                    if rel_d3 then cfg.save() end
+                    imgui.Spacing()
+                    local c_d4, v_d4, rel_d4 = ui.slider_int("sld_aa", u8"Задержка Анти-Админ реакции (мс)", config.anti_admin_delay_ms or 150, 0, 2000, "%d мс", 50)
+                    if c_d4 then
+                        config.anti_admin_delay_ms = v_d4
+                        anti_admin_delay_buf[0] = v_d4
+                    end
+                    if rel_d4 then cfg.save() end
 
                 elseif state.settings_tab == 3 then
-                    imgui.TextDisabled(u8"ОПОВЕЩЕНИЯ В ЧАТЕ SAMP")
+                    imgui.TextDisabled(u8"Оповещения в чате SAMP")
                     local n1, nv1 = ui.toggle("n_pub", "Уведомлять о публикации объявления", config.notify_publish)
                     if n1 then config.notify_publish = nv1; cfg.save() end
                     local n2, nv2 = ui.toggle("n_rej", "Уведомлять об отклонении по ПРО", config.notify_reject)
                     if n2 then config.notify_reject = nv2; cfg.save() end
                     local n3, nv3 = ui.toggle("n_cat", "Уведомлять о поимке объявления из очереди", config.notify_catch)
                     if n3 then config.notify_catch = nv3; cfg.save() end
-                    local n4, nv4 = ui.toggle("n_err", "Уведомлять об ошибках API / резерве", config.notify_error)
+                    local n4, nv4 = ui.toggle("n_err", "Уведомлять об ошибках API", config.notify_error)
                     if n4 then config.notify_error = nv4; cfg.save() end
                     local n5, nv5 = ui.toggle("n_tim", "Показывать скорость ответа ИИ (сек) в чате", config.notify_timing)
                     if n5 then config.notify_timing = nv5; cfg.save() end
 
                 elseif state.settings_tab == 4 then
-                    imgui.TextDisabled(u8"НАСТРОЙКИ GOOGLE GEMINI AI")
+                    imgui.TextDisabled(u8"Настройки AI")
                     imgui.Spacing()
 
-                    imgui.Text(u8"API Ключ:")
-                    imgui.SameLine(imgui.GetContentRegionAvail().x - 155)
-                    if ui.button("get_api_key", imgui.ImVec2(155, 22), u8"Получить API ключ", {
-                        bg = { ar, ag, ab, 0.85 }
-                    }) then
-                        open_url_async("https://aistudio.google.com/apikey")
-                    end
-                    imgui.PushItemWidth(imgui.GetContentRegionAvail().x - 90)
-                    local key_flags = state.show_api_key[0] and 0 or ((imgui.InputTextFlags and imgui.InputTextFlags.Password) or 32768)
-                    if imgui.InputText("##ApiKeyInput", api_key_buf, 256, key_flags) then
-                        config.api_key = ffi.string(api_key_buf)
+                    local cur_api = config.ai_api_type or "gemini"
+                    local api_lbl = (cur_api == "openai") and u8"OpenAI / совместимые" or u8"Google Gemini"
+                    imgui.Text(u8"Тип API:")
+                    imgui.PushItemWidth(-1)
+                    if imgui.BeginCombo("##ApiTypeCombo", api_lbl) then
+                        if imgui.Selectable(u8"Google Gemini", cur_api == "gemini") then
+                            config.ai_api_type = "gemini"
+                            cfg.save()
+                        end
+                        if imgui.Selectable(u8"OpenAI / совместимые", cur_api == "openai") then
+                            config.ai_api_type = "openai"
+                            cfg.save()
+                        end
+                        imgui.EndCombo()
                     end
                     imgui.PopItemWidth()
-                    imgui.SameLine()
-                    if ui.button("toggle_key", imgui.ImVec2(82, 26), u8(state.show_api_key[0] and "Скрыть" or "Показать")) then
-                        state.show_api_key[0] = not state.show_api_key[0]
+
+                    imgui.Spacing()
+
+                    if (config.ai_api_type or "gemini") == "gemini" then
+                        imgui.Text(u8"API ключ:")
+                        imgui.SameLine(imgui.GetContentRegionAvail().x - 155)
+                        if ui.button("get_api_key", imgui.ImVec2(155, 22), u8"Получить API ключ", {
+                            bg = { ar, ag, ab, 0.85 }
+                        }) then
+                            open_url_async("https://aistudio.google.com/apikey")
+                        end
+                        imgui.PushItemWidth(imgui.GetContentRegionAvail().x - 90)
+                        local key_flags = state.show_api_key[0] and 0 or ((imgui.InputTextFlags and imgui.InputTextFlags.Password) or 32768)
+                        if imgui.InputText("##ApiKeyInput", api_key_buf, 256, key_flags) then
+                            config.api_key = ffi.string(api_key_buf)
+                        end
+                        imgui.PopItemWidth()
+                        imgui.SameLine()
+                        if ui.button("toggle_key", imgui.ImVec2(82, 26), u8(state.show_api_key[0] and "Скрыть" or "Показать")) then
+                            state.show_api_key[0] = not state.show_api_key[0]
+                        end
+                    else
+                        -- Блок API ссылки для OpenAI-совместимых сервисов
+                        imgui.Text(u8"API ссылка:")
+                        imgui.SameLine(0, 8)
+                        ui.info_badge("oai_url_hint", u8"Выберите стандартный адрес ChatGPT (OpenAI) или введите свой базовый адрес (DeepSeek, Groq, OpenRouter, свой прокси/локальный сервер).\nСкрипт сам подставит /v1/chat/completions при необходимости.")
+                        local ch_url, new_url_mode = ui.segmented("oai_url_mode_seg", {
+                            { id = "default", label = u8"ChatGPT (OpenAI)" },
+                            { id = "custom",  label = u8"Своя ссылка" }
+                        }, config.openai_url_mode or "default", 28)
+                        if ch_url then
+                            config.openai_url_mode = new_url_mode
+                            cfg.save()
+                        end
+
+                        if (config.openai_url_mode or "default") == "custom" then
+                            imgui.PushItemWidth(-1)
+                            if imgui.InputTextWithHint("##OpenAiCustomUrl", u8"https://api.deepseek.com или полный /v1/chat/completions", openai_url_buf, 256) then
+                                config.openai_custom_url = ffi.string(openai_url_buf)
+                            end
+                            imgui.PopItemWidth()
+                            local resolved = resolve_openai_chat_url()
+                            imgui.TextDisabled(u8("Эндпоинт: " .. (resolved ~= "" and resolved or "не задан")))
+                        else
+                            imgui.TextDisabled(u8("Эндпоинт: " .. cfg.OPENAI_DEFAULT_URL))
+                        end
+
+                        imgui.Spacing()
+                        imgui.Text(u8"Токен ИИ:")
+                        imgui.PushItemWidth(imgui.GetContentRegionAvail().x - 90)
+                        local key_flags = state.show_api_key[0] and 0 or ((imgui.InputTextFlags and imgui.InputTextFlags.Password) or 32768)
+                        if imgui.InputTextWithHint("##OpenAiKeyInput", u8"sk-...", openai_key_buf, 256, key_flags) then
+                            config.openai_api_key = ffi.string(openai_key_buf)
+                        end
+                        imgui.PopItemWidth()
+                        imgui.SameLine()
+                        if ui.button("toggle_key_oai", imgui.ImVec2(82, 26), u8(state.show_api_key[0] and "Скрыть" or "Показать")) then
+                            state.show_api_key[0] = not state.show_api_key[0]
+                        end
                     end
 
                     imgui.Spacing()
@@ -2026,7 +2749,7 @@ imgui.OnFrame(
                         cfg.save()
                     end
                     imgui.SameLine()
-                    ui.info_badge("proxy_info", u8"SOCKS5 или HTTP прокси для запросов к Gemini API.\nПримеры: 172.0.0.1:10808, 192.168.1.145:10808,\nsocks5://127.0.0.1:10808, http://127.0.0.1:10808")
+                    ui.info_badge("proxy_info", u8"SOCKS5 или HTTP прокси для запросов к API.\nПримеры: 127.0.0.1:10808, localhost:10808,\nsocks5://127.0.0.1:10808, http://127.0.0.1:10808")
 
                     if config.proxy_enabled then
                         imgui.Text(u8"SOCKS5 / HTTP прокси:")
@@ -2036,29 +2759,73 @@ imgui.OnFrame(
                             http.set_proxy(config.proxy_enabled, config.proxy_addr)
                         end
                         imgui.PopItemWidth()
-                        imgui.TextDisabled(u8"Например: 172.0.0.1:10808 или 192.168.1.145:10808")
+                        imgui.TextDisabled(u8"Например: 127.0.0.1:10808 или localhost:10808")
                     end
 
                     imgui.Spacing()
                     imgui.Text(u8"Активная модель:")
-                    imgui.PushItemWidth(imgui.GetContentRegionAvail().x - 165)
-                    if imgui.BeginCombo("##ModelCombo", config.model) then
-                        for _, mname in ipairs(model_list) do
-                            if imgui.Selectable(mname, config.model == mname) then
-                                config.model = mname
-                                cfg.save()
+                    if (config.ai_api_type or "gemini") == "gemini" then
+                        imgui.PushItemWidth(imgui.GetContentRegionAvail().x - 165)
+                        if imgui.BeginCombo("##ModelCombo", config.model) then
+                            for _, mname in ipairs(model_list) do
+                                if imgui.Selectable(mname, config.model == mname) then
+                                    config.model = mname
+                                    cfg.save()
+                                end
                             end
+                            imgui.EndCombo()
                         end
-                        imgui.EndCombo()
+                        imgui.PopItemWidth()
+                        imgui.SameLine()
+                        if ui.button("refresh_models", imgui.ImVec2(158, 26), u8(state.models_loading and "Загрузка..." or "Обновить с API")) then
+                            config.api_key = ffi.string(api_key_buf)
+                            config.proxy_addr = ffi.string(proxy_buf)
+                            http.set_proxy(config.proxy_enabled, config.proxy_addr)
+                            fetch_models_from_token()
+                        end
+                    else
+                        imgui.PushItemWidth(imgui.GetContentRegionAvail().x - 165)
+                        if imgui.BeginCombo("##OpenAiModelCombo", config.openai_model or "gpt-4o-mini") then
+                            for _, mname in ipairs(openai_model_list) do
+                                if imgui.Selectable(mname, (config.openai_model or "") == mname) then
+                                    config.openai_model = mname
+                                    safe_str_copy(openai_model_buf, 128, mname)
+                                    cfg.save()
+                                end
+                            end
+                            imgui.EndCombo()
+                        end
+                        imgui.PopItemWidth()
+                        imgui.SameLine()
+                        if ui.button("refresh_oai_models", imgui.ImVec2(158, 26), u8(state.models_loading and "Загрузка..." or "Обновить с API")) then
+                            config.openai_api_key = ffi.string(openai_key_buf)
+                            config.openai_custom_url = ffi.string(openai_url_buf)
+                            config.proxy_addr = ffi.string(proxy_buf)
+                            http.set_proxy(config.proxy_enabled, config.proxy_addr)
+                            fetch_models_from_token()
+                        end
+                        imgui.PushItemWidth(-1)
+                        if imgui.InputTextWithHint("##OpenAiModelCustom", u8"Или введите имя модели вручную (gpt-4o-mini, deepseek-chat...)", openai_model_buf, 128) then
+                            config.openai_model = ffi.string(openai_model_buf)
+                        end
+                        imgui.PopItemWidth()
                     end
-                    imgui.PopItemWidth()
-                    imgui.SameLine()
-                    if ui.button("refresh_models", imgui.ImVec2(158, 26), u8(state.models_loading and "Загрузка..." or "Обновить с API")) then
-                        config.api_key = ffi.string(api_key_buf)
-                        config.proxy_addr = ffi.string(proxy_buf)
-                        http.set_proxy(config.proxy_enabled, config.proxy_addr)
-                        fetch_models_from_token()
+
+                    imgui.Spacing()
+                    local temp_off = tonumber(config.ai_temp_offset) or 0.0
+                    local temp_sign = (temp_off > 0.05) and "+" or ""
+                    local temp_fmt = string.format("%s%%.1f (API %.2f)", temp_sign, get_ai_temperature())
+                    local c_tp, v_tp, rel_tp = ui.slider_float("sld_ai_temp", u8"Температура ИИ", temp_off, -1.0, 1.0, temp_fmt, 0.1)
+                    if c_tp then
+                        config.ai_temp_offset = v_tp
                     end
+                    if rel_tp then cfg.save() end
+                    local r_lbl = u8"Живее, но риск выдумок"
+                    local r_w = imgui.CalcTextSize(r_lbl).x
+                    local aw_tp = imgui.GetContentRegionAvail().x
+                    imgui.TextDisabled(u8"Строже по ПРО, но шаблоннее")
+                    imgui.SameLine(math.max(10.0, aw_tp - r_w))
+                    imgui.TextDisabled("%s", r_lbl)
 
                     imgui.Spacing()
                     imgui.Text(u8"Инструкции ПРО для ИИ:")
@@ -2084,6 +2851,9 @@ imgui.OnFrame(
                         bg = { ar, ag, ab, 0.90 }
                     }) then
                         config.api_key = ffi.string(api_key_buf)
+                        config.openai_api_key = ffi.string(openai_key_buf)
+                        config.openai_custom_url = ffi.string(openai_url_buf)
+                        config.openai_model = ffi.string(openai_model_buf)
                         config.proxy_addr = ffi.string(proxy_buf)
                         config.system_prompt = ffi.string(prompt_buf)
                         http.set_proxy(config.proxy_enabled, config.proxy_addr)
@@ -2091,7 +2861,7 @@ imgui.OnFrame(
                     end
                     imgui.SameLine()
                     if state.test_loading then
-                        imgui.TextColored(imgui.ImVec4(ar, ag, ab, anim.pulse_glow), u8"● Генерация...")
+                        ui.dot_label(u8"Генерация...", { ar, ag, ab, anim.pulse_glow }, true)
                     elseif state.test_status ~= "" then
                         imgui.TextColored(imgui.ImVec4(0.25, 0.88, 0.50, 1.0), "%s", u8(state.test_status))
                     end
@@ -2106,69 +2876,99 @@ imgui.OnFrame(
                 imgui.EndChild()
 
             -- ================================================================
-            -- ВКЛАДКА 6: LEARN
+            -- ВКЛАДКА 6: TRAINING
             -- ================================================================
             elseif state.main_tab == 6 then
-                imgui.BeginChild("##LearnLeft", imgui.ImVec2(245, 0), true)
-                imgui.TextDisabled(u8"АВТО-ОБУЧЕНИЕ AI")
+                local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
+                imgui.BeginChild("##LearnLeft", imgui.ImVec2(225, 0), true, no_sb)
+                imgui.TextDisabled(u8"Авто-обучение AI")
                 imgui.Spacing()
-                local cl, vl = ui.toggle("auto_learn", "Включить автообучение", config.auto_learn)
+                local cl, vl = ui.toggle("auto_learn", "Автообучение", config.auto_learn)
                 if cl then config.auto_learn = vl; cfg.save() end
 
                 imgui.Spacing()
                 local c_cnt = cfg.count_cache()
                 imgui.Text(string.format(u8"Память: %d / 500", c_cnt))
-                imgui.ProgressBar(math.min(1.0, c_cnt / 500), imgui.ImVec2(-1, 14), "")
+                imgui.ProgressBar(math.min(1.0, c_cnt / 500), imgui.ImVec2(-1, 12), "")
 
                 imgui.Spacing()
-                if ui.button("learn_clear", imgui.ImVec2(220, 30), u8"Очистить всё", {
-                    bg = { 0.78, 0.22, 0.25, 0.90 }, bg_hover = { 0.90, 0.28, 0.30, 1.0 }, border_col = { 0.9, 0.3, 0.3 }
+                local now_lc = os.clock()
+                local confirm_lc = now_lc < (state.confirm_learn_clear_until or 0)
+                local lc_lbl = confirm_lc
+                    and string.format("Подтвердить (%ds)", math.ceil(state.confirm_learn_clear_until - now_lc))
+                    or "Очистить всё"
+                if ui.button("learn_clear", imgui.ImVec2(imgui.GetContentRegionAvail().x, 30), u8(lc_lbl), {
+                    bg = confirm_lc and { 0.85, 0.22, 0.22, 0.95 } or { 0.72, 0.22, 0.25, 0.88 },
+                    bg_hover = { 0.90, 0.28, 0.30, 1.0 },
+                    border_col = { 0.9, 0.3, 0.3 }
                 }) then
-                    config.cache = {}
-                    config.learn_log = {}
-                    cfg.save()
+                    if confirm_lc then
+                        config.cache = {}
+                        config.learn_log = {}
+                        state.confirm_learn_clear_until = 0.0
+                        cfg.save()
+                        notify_chat(true, 0x22C55E, "[NewsAI] История обучения и кэш очищены.")
+                    else
+                        state.confirm_learn_clear_until = now_lc + 5.0
+                    end
                 end
 
                 imgui.Spacing()
                 imgui.Separator()
                 imgui.Spacing()
-                imgui.TextWrapped(u8"ИИ запоминает, как вы исправляете его ответы, и в следующий раз мгновенно подставляет ваш вариант из кэша.")
+                imgui.PushTextWrapPos(imgui.GetContentRegionAvail().x)
+                imgui.TextDisabled(u8"ИИ запоминает, как вы исправляете его ответы, и в следующий раз мгновенно подставляет ваш вариант из кэша.")
+                imgui.PopTextWrapPos()
                 imgui.EndChild()
 
                 imgui.SameLine()
                 imgui.BeginChild("##LearnRight", imgui.ImVec2(0, 0), true)
-                imgui.TextDisabled(u8"Последние исправления")
+                imgui.TextDisabled(u8("Последние исправления (" .. tostring(#config.learn_log) .. ")"))
                 imgui.Separator()
                 imgui.Spacing()
                 if #config.learn_log == 0 then
                     imgui.TextDisabled(u8"Пока нет ручных исправлений.")
                 else
                     local del_idx = nil
+                    local r_w = math.max(140.0, imgui.GetContentRegionAvail().x - 36.0)
+                    local lh = imgui.GetTextLineHeight()
                     for i, item in ipairs(config.learn_log) do
-                        imgui.BeginChild("##LearnItem_" .. i, imgui.ImVec2(-1, 76), true)
-                        imgui.TextColored(imgui.ImVec4(0.95, 0.78, 0.28, 1.0), "[" .. item.time .. "]")
-                        imgui.SameLine(imgui.GetContentRegionAvail().x - 26)
-                        if ui.button("ldel_" .. i, imgui.ImVec2(24, 20), "x", {
-                            bg = { 0.72, 0.20, 0.24, 0.85 }, bg_hover = { 0.92, 0.26, 0.30, 1.0 }, border_col = { 0.9, 0.3, 0.3 }
-                        }) then
+                        local r_txt = u8("Было: " .. (item.raw or ""))
+                        local a_txt = u8("AI: " .. (item.ai or ""))
+                        local y_txt = u8("Вы: " .. (item.corrected or ""))
+                        local l1 = math.max(1, math.ceil((imgui.CalcTextSize(r_txt).x + 8.0) / r_w))
+                        local l2 = math.max(1, math.ceil((imgui.CalcTextSize(a_txt).x + 8.0) / r_w))
+                        local l3 = math.max(1, math.ceil((imgui.CalcTextSize(y_txt).x + 8.0) / r_w))
+                        local item_h = math.max(96, 48 + (l1 + l2 + l3) * (lh + 2.0))
+
+                        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(12, 9))
+                        imgui.BeginChild("##LearnItem_" .. i, imgui.ImVec2(-1, item_h), true, no_sb)
+                        local iw = imgui.GetContentRegionAvail().x
+                        imgui.TextColored(imgui.ImVec4(0.95, 0.78, 0.28, 1.0), "[" .. (item.time or "") .. "]")
+                        imgui.SameLine(math.max(20.0, iw - 22.0))
+                        if ui.icon_close_btn("ldel_" .. i, 20, { circle = true }) then
                             del_idx = i
                         end
-                        imgui.TextDisabled("%s", u8("Было: " .. item.raw))
-                        imgui.TextColored(imgui.ImVec4(0.95, 0.40, 0.40, 1.0), "%s", u8("AI: " .. item.ai))
-                        imgui.TextColored(imgui.ImVec4(0.25, 0.88, 0.50, 1.0), "%s", u8("Вы: " .. item.corrected))
+                        imgui.PushTextWrapPos(iw - 4.0)
+                        imgui.TextDisabled("%s", r_txt)
+                        imgui.TextColored(imgui.ImVec4(0.95, 0.42, 0.42, 1.0), "%s", a_txt)
+                        imgui.TextColored(imgui.ImVec4(0.28, 0.90, 0.54, 1.0), "%s", y_txt)
+                        imgui.PopTextWrapPos()
                         imgui.EndChild()
+                        imgui.PopStyleVar()
+                        imgui.Spacing()
                     end
                     if del_idx then table.remove(config.learn_log, del_idx); cfg.save() end
                 end
                 imgui.EndChild()
 
             -- ================================================================
-            -- ВКЛАДКА 7: INFO
+            -- ВКЛАДКА 7: ABOUT
             -- ================================================================
             elseif state.main_tab == 7 then
                 imgui.BeginChild("##InfoBox", imgui.ImVec2(-1, 0), true)
-                imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8"NewsAI v1.1.1")
-                imgui.TextDisabled(u8"Умный помощник редактора СМИ (Arizona RP) на базе Google Gemini AI")
+                imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8"NewsAI v1.2.0")
+                imgui.TextDisabled(u8"Умный помощник редактора СМИ (Arizona RP) на базе Gemini и OpenAI-совместимых API")
                 imgui.Spacing()
                 imgui.Separator()
                 imgui.Spacing()
@@ -2185,24 +2985,27 @@ imgui.OnFrame(
                     open_url_async("https://github.com/pronibgr/news-ai")
                 end
                 imgui.SameLine()
-                if ui.button("info_open_key", imgui.ImVec2(195, 32), u8"Получить API ключ") then
+                if ui.button("info_open_key", imgui.ImVec2(195, 32), u8"Получить Gemini ключ") then
                     open_url_async("https://aistudio.google.com/apikey")
                 end
 
                 imgui.Spacing()
                 imgui.Separator()
                 imgui.Spacing()
-                imgui.TextDisabled(u8"ВОЗМОЖНОСТИ")
+                imgui.TextDisabled(u8"Возможности")
                 imgui.BulletText(u8"Автоловля объявлений (пикап ALT и /newsredak) с пропуском занятых")
-                imgui.BulletText(u8"Редакция по правилам ПРО через Google Gemini AI + локальный кэш")
-                imgui.BulletText(u8"Автообучение на ваших правках и передача примеров в нейросеть")
+                imgui.BulletText(u8"Редакция по правилам ПРО через Google Gemini или OpenAI-совместимый API")
+                imgui.BulletText(u8"Автообучение на ваших правках и мгновенный локальный кэш")
                 imgui.BulletText(u8"Встроенная поддержка SOCKS5 и HTTP прокси")
-                imgui.BulletText(u8"Dynamic Island, редактор HUD и статистика доходов за 3 дня")
+                imgui.BulletText(u8"Островок, мини-HUD, стили Default/Apple и статистика доходов")
                 imgui.EndChild()
             end
+            imgui.PopStyleVar() -- Alpha (tab_fade)
+            imgui.EndChild()     -- ##MainContent
         end
         imgui.End()
-        imgui.PopStyleVar()
+        imgui.PopStyleColor()
+        imgui.PopStyleVar(3)
     end
 )
 
@@ -2215,7 +3018,7 @@ function main()
         state.main_open[0] = not state.main_open[0]
     end)
 
-    sampAddChatMessage(cp1251("{3B82F6}[NewsAI]{FFFFFF} v1.1.1 загружен! {3B82F6}F3{FFFFFF} или {3B82F6}/smi{FFFFFF} — меню."), 0x3B82F6)
+    sampAddChatMessage(cp1251("{3B82F6}[NewsAI]{FFFFFF} v1.2.0 загружен! {3B82F6}F3{FFFFFF} или {3B82F6}/smi{FFFFFF} — меню."), 0x3B82F6)
 
     while true do
         wait(0)
@@ -2228,7 +3031,8 @@ function main()
         end
 
         -- Авто-нажатие ALT (на пикапе) или /newsredak даже в свернутом режиме и при открытом чате
-        if config.script_enabled and config.auto_catch and config.auto_poll and not state.active_ad
+        if config.script_enabled and not state.anti_admin_triggered and config.auto_catch and config.auto_poll
+           and not state.active_ad and os.clock() >= (state.catching_until or 0)
            and sampIsLocalPlayerSpawned()
            and not sampIsDialogActive()
            and not isCharInAnyCar(PLAYER_PED) then

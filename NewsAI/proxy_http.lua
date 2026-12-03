@@ -134,18 +134,31 @@ local function write_file_all(path, content)
     return true
 end
 
-local function start_curl_process(method, target_url, proxy_url, req_file, resp_file, hdr_file, err_file, timeout_sec)
+local function start_curl_process(method, target_url, proxy_url, req_file, resp_file, hdr_file, err_file, timeout_sec, extra_headers)
     local parts = {
         'curl.exe',
         '-s', '-S',
         '--max-time', tostring(timeout_sec or 15),
         '--connect-timeout', '6',
-        '-X', method,
-        '--proxy', '"' .. proxy_url .. '"',
-        '-D', '"' .. hdr_file .. '"',
-        '-o', '"' .. resp_file .. '"',
-        '--stderr', '"' .. err_file .. '"'
+        '-X', method
     }
+    if proxy_url and proxy_url ~= "" then
+        table.insert(parts, '--proxy')
+        table.insert(parts, '"' .. proxy_url .. '"')
+    end
+    table.insert(parts, '-D'); table.insert(parts, '"' .. hdr_file .. '"')
+    table.insert(parts, '-o'); table.insert(parts, '"' .. resp_file .. '"')
+    table.insert(parts, '--stderr'); table.insert(parts, '"' .. err_file .. '"')
+    if type(extra_headers) == "table" then
+        for k, v in pairs(extra_headers) do
+            if type(k) == "string" and v ~= nil then
+                local clean_k = k:gsub("[\r\n\"]", "")
+                local clean_v = tostring(v):gsub("[\r\n\"]", "")
+                table.insert(parts, '-H')
+                table.insert(parts, '"' .. clean_k .. ': ' .. clean_v .. '"')
+            end
+        end
+    end
     if req_file then
         table.insert(parts, '-H')
         table.insert(parts, '"Content-Type: application/json"')
@@ -217,7 +230,7 @@ function M.tick()
                 job.try_http_fallback = false
                 local new_proc, perr = start_curl_process(
                     job.method, job.target_url, job.p.http_url,
-                    job.req_file, job.resp_file, job.hdr_file, job.err_file, 12
+                    job.req_file, job.resp_file, job.hdr_file, job.err_file, 12, job.extra_headers
                 )
                 if new_proc then
                     job.proc = new_proc
@@ -238,11 +251,15 @@ function M.tick()
     end
 end
 
-function M.request_async(method, target_url, body, proxy_raw, on_complete)
-    local p, perr = M.parse_proxy(proxy_raw)
-    if not p then
-        if on_complete then on_complete(false, 0, nil, perr or "invalid_proxy") end
-        return
+function M.request_async(method, target_url, body, proxy_raw, on_complete, extra_headers)
+    local p = nil
+    if type(proxy_raw) == "string" and proxy_raw:match("%S") then
+        local perr
+        p, perr = M.parse_proxy(proxy_raw)
+        if not p then
+            if on_complete then on_complete(false, 0, nil, perr or "invalid_proxy") end
+            return
+        end
     end
 
     req_seq = req_seq + 1
@@ -260,9 +277,9 @@ function M.request_async(method, target_url, body, proxy_raw, on_complete)
         return
     end
 
-    local use_url = (p.mode == "http") and p.http_url or p.socks_url
-    local timeout_sec = (p.mode == "auto") and 12 or 15
-    local proc, serr = start_curl_process(method, target_url, use_url, req_file, resp_file, hdr_file, err_file, timeout_sec)
+    local use_url = p and ((p.mode == "http") and p.http_url or p.socks_url) or nil
+    local timeout_sec = (p and p.mode == "auto") and 12 or 18
+    local proc, serr = start_curl_process(method, target_url, use_url, req_file, resp_file, hdr_file, err_file, timeout_sec, extra_headers)
     if not proc then
         if req_file then pcall(os.remove, req_file) end
         if on_complete then on_complete(false, 0, nil, serr or "CreateProcessA_failed") end
@@ -273,7 +290,8 @@ function M.request_async(method, target_url, body, proxy_raw, on_complete)
         method = method,
         target_url = target_url,
         p = p,
-        try_http_fallback = (p.mode == "auto"),
+        extra_headers = extra_headers,
+        try_http_fallback = (p ~= nil and p.mode == "auto"),
         req_file = req_file,
         resp_file = resp_file,
         hdr_file = hdr_file,
