@@ -37,6 +37,7 @@ local DEFAULT_TEMPLATES = {
     admin_check = "⚠️ ПОДОЗРЕНИЕ НА ПРОВЕРКУ ({reason})!\n{text}",
     mention = "💬 Упоминание в чате ({matched}):\n{text}",
     nearby_chat = "🗣 Чат рядом с игроком:\n{text}",
+    reward = "🎁 Награда / достижение:\n{text}",
     error = "❌ Ошибка бота (код {code}):\n{error}",
     anti_admin = "🚨 СРАБОТАЛ АНТИ-АДМИН ({mode})!\nИсточник: {source}\n{text}",
     crash = "💥 Скрипт экстренно завершил работу (возможен вылет/краш)!",
@@ -49,6 +50,7 @@ local TEMPLATE_ITEMS = {
     { key = "admin_check", cfg_key = "notify_admin_check", label = "Подозрение на проверку",      vars = "{reason}, {text}, {source}" },
     { key = "mention",     cfg_key = "notify_mention",     label = "Упоминание в чате (@id/@ник)",vars = "{matched}, {text}, {nick}, {id}" },
     { key = "nearby_chat", cfg_key = "notify_nearby_chat", label = "Сообщения рядом в чате",      vars = "{text}, {nick}" },
+    { key = "reward",      cfg_key = "notify_reward",      label = "Награды и достижения",        vars = "{text}" },
     { key = "error",       cfg_key = "notify_error",       label = "Ошибки бота и таймауты",      vars = "{code}, {error}, {model}" },
     { key = "anti_admin",  cfg_key = "notify_anti_admin",  label = "Срабатывание Анти-Админ",     vars = "{mode}, {source}, {text}" },
     { key = "crash",       cfg_key = "notify_crash",       label = "Вылет / завершение скрипта",  vars = "{nick}, {server}" },
@@ -70,6 +72,7 @@ local function default_cfg()
         notify_admin_check = true,
         notify_mention = true,
         notify_nearby_chat = true,
+        notify_reward = true,
         notify_error = true,
         notify_anti_admin = true,
         notify_crash = true,
@@ -712,6 +715,10 @@ function M.on_event(ev, data)
         send_notification("nearby_chat", {
             text = data.text or "",
             nick = bs.my_nick or ""
+        })
+    elseif ev == "reward_message" then
+        send_notification("reward", {
+            text = data.text or ""
         })
     elseif ev == "ai_error" then
         send_notification("error", {

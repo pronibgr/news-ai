@@ -1434,6 +1434,14 @@ function sampev.onServerMessage(color, text)
                         plugins.emit("nearby_chat", { text = utf_text, my_nick = my_nick })
                     end
                 end
+            elseif not is_adm and not is_chk then
+                local is_reward =
+                    (no_ts_low:find("^%[информация%]") and (no_ts_low:find("вы получили") or no_ts_low:find("достижени") or no_ts_low:find("выполнили"))) or
+                    no_ts_low:find("вы получили талон:") or
+                    no_ts_low:find("за полученное достижение")
+                if is_reward then
+                    plugins.emit("reward_message", { text = utf_text })
+                end
             end
         end
     end
