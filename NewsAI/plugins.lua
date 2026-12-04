@@ -3,8 +3,11 @@ local has_dkjson, dkjson = pcall(require, 'dkjson')
 local imgui = require('mimgui')
 local encoding = require('encoding')
 encoding.default = 'CP1251'
-local u8 = encoding.UTF8
-local cp1251 = encoding.CP1251
+local u8 = function(s) return s end
+local cp1251 = function(s)
+    local ok, res = pcall(function() return encoding.UTF8:decode(s or "") end)
+    return ok and res or tostring(s or "")
+end
 
 local ui = require('NewsAI.ui')
 local http = require('NewsAI.async_http')
