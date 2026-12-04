@@ -1,6 +1,6 @@
 script_name("NewsAI")
 script_author("pronibgr")
-script_version("1.2.0")
+script_version("1.0.0")
 
 if jit and jit.off then
     pcall(jit.off)
@@ -375,7 +375,8 @@ local function get_current_cash()
 end
 
 local function update_money_tracker()
-    if not isSampAvailable() or not sampIsLocalPlayerSpawned() then
+    local ok_gs, gs = pcall(sampGetGamestate)
+    if not isSampAvailable() or (ok_gs and type(gs) == "number" and gs ~= 3) or not sampIsLocalPlayerSpawned() then
         session.money_init = false
         return
     end
@@ -394,9 +395,14 @@ local function update_money_tracker()
         return
     end
 
+    if cur == 0 and session.prev_money > 0 then
+        session.money_init = false
+        return
+    end
+
     local delta = cur - session.prev_money
     if delta ~= 0 then
-        if (session.prev_money == 0 and cur > 1000000) or (delta > 5000000 and (os.clock() - (session.spawn_at or 0)) < 12.0) then
+        if (session.prev_money == 0 and cur > 100000) or (math.abs(delta) > 5000000 and (os.clock() - (session.spawn_at or 0)) < 12.0) then
             session.prev_money = cur
             return
         end
@@ -3148,7 +3154,7 @@ imgui.OnFrame(
 
             elseif state.main_tab == 8 then
                 imgui.BeginChild("##InfoBox", imgui.ImVec2(-1, 0), true, imgui.WindowFlags.NoScrollWithMouse)
-                imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8"NewsAI v1.2.0")
+                imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8"NewsAI v1.0.0")
                 imgui.TextDisabled(u8"Умный помощник редактора СМИ (Arizona RP) на базе Gemini и OpenAI-совместимых API")
                 imgui.Spacing()
                 imgui.Separator()
@@ -3491,7 +3497,7 @@ function main()
         pcall(plugins.init, build_plugin_bridge())
     end
 
-    sampAddChatMessage(cp1251("{3B82F6}[NewsAI]{FFFFFF} v1.2.0 загружен! {3B82F6}F3{FFFFFF} или {3B82F6}/smi{FFFFFF} — меню."), 0x3B82F6)
+    sampAddChatMessage(cp1251("{3B82F6}[NewsAI]{FFFFFF} v1.0.0 загружен! {3B82F6}F3{FFFFFF} или {3B82F6}/smi{FFFFFF} — меню."), 0x3B82F6)
 
     while true do
         wait(0)
