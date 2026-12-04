@@ -2120,7 +2120,7 @@ imgui.OnFrame(
             imgui.SetCursorPosX(12)
             ui.dot_label("NewsAI", { 0.95, 0.97, 1.0, 1.0 }, true, { ar, ag, ab, 1.0 })
             imgui.SameLine(132)
-            imgui.TextDisabled("v1.2")
+            imgui.TextDisabled("v1.0")
             imgui.Spacing()
             imgui.Separator()
             imgui.Spacing()

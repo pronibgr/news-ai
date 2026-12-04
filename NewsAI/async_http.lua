@@ -123,7 +123,7 @@ local function build_raw_http_request(method, parsed_url, body, extra_headers)
     local lines = {
         string.format("%s %s HTTP/1.1", method or "GET", path),
         "Host: " .. host_hdr,
-        "User-Agent: NewsAI/1.2",
+        "User-Agent: NewsAI/1.0",
         "Accept: application/json",
         "Accept-Encoding: identity",
         "Connection: close"
