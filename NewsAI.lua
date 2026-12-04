@@ -2780,6 +2780,30 @@ imgui.OnFrame(
                     }, config.anti_admin_mode or "quit", 28)
                     if ch_aa then config.anti_admin_mode = new_aa; cfg.save() end
 
+                    imgui.Spacing()
+                    imgui.Separator()
+                    imgui.Spacing()
+                    imgui.TextDisabled(u8"Прокси")
+                    local c_px, v_px = ui.toggle("s_proxy", "Включить прокси", config.proxy_enabled)
+                    if c_px then
+                        config.proxy_enabled = v_px
+                        http.set_proxy(config.proxy_enabled, config.proxy_addr)
+                        cfg.save()
+                    end
+                    imgui.SameLine()
+                    ui.info_badge("proxy_info", u8"SOCKS5 или HTTP прокси для скрипта и плагинов.\nПримеры: 127.0.0.1:10808, localhost:10808,\nsocks5://127.0.0.1:10808, http://127.0.0.1:10808")
+
+                    if config.proxy_enabled then
+                        imgui.Text(u8"SOCKS5 / HTTP прокси:")
+                        imgui.PushItemWidth(-1)
+                        if imgui.InputText("##ProxyInput", proxy_buf, 256) then
+                            config.proxy_addr = ffi.string(proxy_buf)
+                            http.set_proxy(config.proxy_enabled, config.proxy_addr)
+                        end
+                        imgui.PopItemWidth()
+                        imgui.TextDisabled(u8"Например: 127.0.0.1:10808 или localhost:10808")
+                    end
+
                 elseif state.settings_tab == 2 then
                     imgui.TextDisabled(u8"Таймеры и задержки")
                     imgui.Spacing()
@@ -2911,27 +2935,6 @@ imgui.OnFrame(
                         if ui.button("toggle_key_oai", imgui.ImVec2(82, 26), u8(state.show_api_key[0] and "Скрыть" or "Показать")) then
                             state.show_api_key[0] = not state.show_api_key[0]
                         end
-                    end
-
-                    imgui.Spacing()
-                    local c_px, v_px = ui.toggle("s_proxy", "Включить прокси", config.proxy_enabled)
-                    if c_px then
-                        config.proxy_enabled = v_px
-                        http.set_proxy(config.proxy_enabled, config.proxy_addr)
-                        cfg.save()
-                    end
-                    imgui.SameLine()
-                    ui.info_badge("proxy_info", u8"SOCKS5 или HTTP прокси для запросов к API.\nПримеры: 127.0.0.1:10808, localhost:10808,\nsocks5://127.0.0.1:10808, http://127.0.0.1:10808")
-
-                    if config.proxy_enabled then
-                        imgui.Text(u8"SOCKS5 / HTTP прокси:")
-                        imgui.PushItemWidth(-1)
-                        if imgui.InputText("##ProxyInput", proxy_buf, 256) then
-                            config.proxy_addr = ffi.string(proxy_buf)
-                            http.set_proxy(config.proxy_enabled, config.proxy_addr)
-                        end
-                        imgui.PopItemWidth()
-                        imgui.TextDisabled(u8"Например: 127.0.0.1:10808 или localhost:10808")
                     end
 
                     imgui.Spacing()
