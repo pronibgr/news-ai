@@ -37,6 +37,7 @@ M.catalog_loading = false
 M.catalog_loaded = false
 M.catalog_error = nil
 M.downloading = {}
+M.updates = {}
 M.confirm_delete = {}
 M.icons = {}
 
@@ -130,6 +131,25 @@ local function write_all_bytes(path, data)
     f:write(data)
     f:close()
     return true
+end
+
+local function compute_checksum(raw)
+    if type(raw) ~= "string" then return nil end
+    local norm = raw:gsub("\r\n", "\n"):gsub("\r", "\n")
+    local has_bit, bitlib = pcall(require, "bit")
+    if has_bit and bitlib then
+        local crc = 0xFFFFFFFF
+        for i = 1, #norm do
+            crc = bitlib.bxor(crc, norm:byte(i))
+            for _ = 1, 8 do
+                local mask = -bitlib.band(crc, 1)
+                crc = bitlib.bxor(bitlib.rshift(crc, 1), bitlib.band(0xEDB88320, mask))
+            end
+        end
+        crc = bitlib.bnot(crc)
+        return bitlib.tohex(crc, 8) .. ":" .. tostring(#norm)
+    end
+    return tostring(#norm)
 end
 
 local function read_json_file(path)
@@ -403,6 +423,36 @@ function M.init(bridge)
     M.fetch_catalog(true)
 end
 
+function M.check_updates(notify_toast)
+    M.updates = {}
+    local names = {}
+    for _, item in ipairs(M.catalog) do
+        if type(item) == "table" and item.id and M.installed[item.id] then
+            local rec = M.installed[item.id]
+            local need = false
+            if type(item.checksum) == "string" and item.checksum ~= "" and rec.path then
+                local raw = read_all_bytes(rec.path)
+                local local_sum = raw and compute_checksum(raw) or nil
+                if local_sum and local_sum ~= item.checksum then
+                    need = true
+                end
+            elseif type(item.version) == "string" and rec.mod and rec.mod.version and item.version ~= rec.mod.version then
+                need = true
+            end
+            if need then
+                M.updates[item.id] = true
+                table.insert(names, tostring(item.name or item.id))
+            end
+        end
+    end
+    if notify_toast and #names > 0 then
+        ui.push_toast(u8"Обновление плагинов", u8("Доступно обновление: " .. table.concat(names, ", ") .. ". Откройте вкладку Plugins."), {
+            kind = "info",
+            duration = 6.0
+        })
+    end
+end
+
 function M.fetch_catalog(silent)
     if M.catalog_loading then return end
     M.catalog_loading = true
@@ -418,6 +468,7 @@ function M.fetch_catalog(silent)
                     get_icon_texture(item.id, item.icon_url)
                 end
             end
+            M.check_updates(silent == true)
             if not silent then
                 ui.push_toast(u8"Плагины", u8("Список плагинов обновлён."), { kind = "success", duration = 3.0 })
             end
@@ -435,7 +486,7 @@ function M.fetch_catalog(silent)
     end, nil, { follow_redirects = true, timeout = 12 })
 end
 
-function M.install_from_catalog(item)
+function M.install_from_catalog(item, is_update)
     if not item or not item.id or not item.download_url or M.downloading[item.id] then return end
     init_dirs()
     M.downloading[item.id] = true
@@ -443,7 +494,7 @@ function M.install_from_catalog(item)
     http.request("GET", item.download_url, nil, function(ok, code, _, raw)
         M.downloading[item.id] = nil
         if not ok or code < 200 or code >= 300 or type(raw) ~= "string" or #raw < 20 then
-            ui.push_toast(u8"Ошибка установки", u8((item.name or item.id) .. " (код " .. tostring(code) .. ")"), { kind = "error", duration = 4.5 })
+            ui.push_toast(u8(is_update and "Ошибка обновления" or "Ошибка установки"), u8((item.name or item.id) .. " (код " .. tostring(code) .. ")"), { kind = "error", duration = 4.5 })
             return
         end
 
@@ -456,7 +507,10 @@ function M.install_from_catalog(item)
 
         local ok_l, err_l = load_plugin_file(target_path, safe_id)
         if ok_l then
-            ui.push_toast(u8"Плагин установлен", u8((item.name or item.id) .. " готов к работе!"), { kind = "success", duration = 4.0 })
+            M.updates[item.id] = nil
+            local ttl = is_update and "Плагин обновлён" or "Плагин установлен"
+            local sub = is_update and ((item.name or item.id) .. " обновлён и перезагружен!") or ((item.name or item.id) .. " готов к работе!")
+            ui.push_toast(u8(ttl), u8(sub), { kind = "success", duration = 4.0 })
         else
             ui.push_toast(u8"Ошибка запуска плагина", u8(tostring(err_l)), { kind = "error", duration = 5.0 })
         end
@@ -614,6 +668,10 @@ local function render_plugin_card(entry, card_w, ar, ag, ab)
             meta = meta .. " · " .. tostring(entry.author)
         end
         imgui.TextDisabled("%s", u8(meta))
+        if M.updates[entry.id] then
+            imgui.SameLine()
+            imgui.TextColored(imgui.ImVec4(0.24, 0.90, 0.52, 1.0), u8"· Доступно обновление")
+        end
     end
     imgui.PushTextWrapPos(math.max(180.0, cw - 4.0))
     imgui.TextDisabled("%s", desc_u8)
@@ -637,21 +695,42 @@ local function render_plugin_card(entry, card_w, ar, ag, ab)
     elseif entry.installed then
         local sq = btn_h
         local gap = 8.0
-        local open_w = math.max(100.0, cw - (sq * 2.0 + gap * 2.0))
+        local has_upd = (M.updates[entry.id] == true) and (entry.cat ~= nil)
+        local is_dl = (M.downloading[entry.id] == true)
 
-        if entry.rec and entry.rec.error then
-            if ui.button("plg_err_" .. entry.id, imgui.ImVec2(open_w, btn_h), u8"Открыть (ошибка загрузки)", {
-                bg = { 0.34, 0.16, 0.18, 0.92 },
-                bg_hover = { 0.82, 0.25, 0.28, 1.0 }
+        if has_upd then
+            local rem_w = math.max(120.0, cw - (sq * 2.0 + gap * 3.0))
+            local upd_w = math.floor(rem_w * 0.62)
+            local open_w = math.max(70.0, rem_w - upd_w)
+            local upd_lbl = is_dl and u8"Обновление..." or u8"Обновить и перезагрузить"
+            if ui.button("plg_upd_" .. entry.id, imgui.ImVec2(upd_w, btn_h), upd_lbl, {
+                bg = { 0.14, 0.52, 0.30, 0.92 },
+                bg_hover = { 0.18, 0.68, 0.38, 1.0 }
             }) then
+                if not is_dl then
+                    M.install_from_catalog(entry.cat, true)
+                end
+            end
+            imgui.SameLine(0, gap)
+            if ui.button("plg_open_" .. entry.id, imgui.ImVec2(open_w, btn_h), u8"Открыть") then
                 M.opened_id = entry.id
             end
         else
-            if ui.button("plg_open_" .. entry.id, imgui.ImVec2(open_w, btn_h), u8"Открыть", {
-                bg = { ar, ag, ab, 0.90 },
-                bg_hover = { math.min(1, ar + 0.08), math.min(1, ag + 0.08), math.min(1, ab + 0.08), 1.0 }
-            }) then
-                M.opened_id = entry.id
+            local open_w = math.max(100.0, cw - (sq * 2.0 + gap * 2.0))
+            if entry.rec and entry.rec.error then
+                if ui.button("plg_err_" .. entry.id, imgui.ImVec2(open_w, btn_h), u8"Открыть (ошибка загрузки)", {
+                    bg = { 0.34, 0.16, 0.18, 0.92 },
+                    bg_hover = { 0.82, 0.25, 0.28, 1.0 }
+                }) then
+                    M.opened_id = entry.id
+                end
+            else
+                if ui.button("plg_open_" .. entry.id, imgui.ImVec2(open_w, btn_h), u8"Открыть", {
+                    bg = { ar, ag, ab, 0.90 },
+                    bg_hover = { math.min(1, ar + 0.08), math.min(1, ag + 0.08), math.min(1, ab + 0.08), 1.0 }
+                }) then
+                    M.opened_id = entry.id
+                end
             end
         end
 
