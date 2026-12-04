@@ -164,8 +164,10 @@ local session = {
     money_init = false,
     prev_money = 0,
     spawn_settle_until = 0,
+    spawn_at = 0,
     minute_income = {},
     minute_buckets = {},
+    income_events = {},
     hour_income = {},
     last_ai_ms = 0,
     stats_dirty = false,
@@ -320,9 +322,17 @@ local function normalize_key(str)
     return utf8_lower(str):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
 end
 
-local function record_income_graph(amount)
+local function record_income_graph(amount, src_label)
     if amount <= 0 then return end
     local now_ts = os.time()
+    table.insert(session.income_events, {
+        amount = amount,
+        time = os.date("%H:%M:%S", now_ts),
+        src = src_label or "Доход"
+    })
+    while #session.income_events > 60 do
+        table.remove(session.income_events, 1)
+    end
     local cur_min = math.floor(now_ts / 60)
     session.minute_buckets[cur_min] = (session.minute_buckets[cur_min] or 0) + amount
     for mk, _ in pairs(session.minute_buckets) do
@@ -375,7 +385,8 @@ local function update_money_tracker()
     if not session.money_init then
         session.money_init = true
         session.prev_money = cur
-        session.spawn_settle_until = os.clock() + 2.5
+        session.spawn_at = os.clock()
+        session.spawn_settle_until = session.spawn_at + 3.0
         return
     end
     if os.clock() < session.spawn_settle_until then
@@ -385,6 +396,10 @@ local function update_money_tracker()
 
     local delta = cur - session.prev_money
     if delta ~= 0 then
+        if (session.prev_money == 0 and cur > 1000000) or (delta > 5000000 and (os.clock() - (session.spawn_at or 0)) < 12.0) then
+            session.prev_money = cur
+            return
+        end
         session.prev_money = cur
         local day = cfg.ensure_day(cfg.get_today_key())
         if delta > 0 then
@@ -392,7 +407,7 @@ local function update_money_tracker()
             session.net_profit = session.net_profit + delta
             day.cash_earned = day.cash_earned + delta
             day.net_profit = day.net_profit + delta
-            record_income_graph(delta)
+            record_income_graph(delta, "Наличные")
         else
             local cost = -delta
             session.spent = session.spent + cost
@@ -1444,7 +1459,7 @@ function sampev.onServerMessage(color, text)
             day.bank_earned = day.bank_earned + amt
             day.net_profit = day.net_profit + amt
             session.stats_dirty = true
-            record_income_graph(amt)
+            record_income_graph(amt, "Банк")
         end
     end
 end
@@ -2365,26 +2380,24 @@ imgui.OnFrame(
                     return "$" .. tostring(v)
                 end
 
-                local now_ts = os.time()
-                local cur_min_ep = math.floor(now_ts / 60)
-                local min_vals = {}
+                local evs = session.income_events or {}
+                local ev_count = #evs
                 local target_min_max = 1
-                local sum_60m = 0
-                local peak_60m = 0
-                for i = 1, 60 do
-                    local ep = cur_min_ep - (60 - i)
-                    local v = session.minute_buckets[ep] or 0
-                    min_vals[i] = v
-                    sum_60m = sum_60m + v
-                    if v > peak_60m then peak_60m = v end
+                local sum_evs = 0
+                local peak_ev = 0
+                for i = 1, ev_count do
+                    local v = evs[i].amount or 0
+                    sum_evs = sum_evs + v
+                    if v > peak_ev then peak_ev = v end
                     if v > target_min_max then target_min_max = v end
                 end
                 anim.min_max = ui.damp(anim.min_max, target_min_max, 9.0, dt)
                 local disp_min_max = math.max(1.0, anim.min_max)
 
                 imgui.Spacing()
-                imgui.TextDisabled(u8(string.format("Доход за 60 минут (Live) · Сумма: %s · Пик: %s/мин",
-                    format_signed_money(sum_60m), format_money(peak_60m))))
+                local last_ev_amt = (ev_count > 0) and (evs[ev_count].amount or 0) or 0
+                imgui.TextDisabled(u8(string.format("Каждая прибавка денег (%d) · Сумма: %s · Последняя: %s",
+                    ev_count, format_signed_money(sum_evs), format_signed_money(last_ev_amt))))
                 imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(10, 8))
                 imgui.BeginChild("##Graph60", imgui.ImVec2(-1, 96), true, no_sb)
                 local draw = imgui.GetWindowDrawList()
@@ -2402,21 +2415,24 @@ imgui.OnFrame(
                     draw:AddText(imgui.ImVec2(gp.x + 2, ly - 6), ui.col32(0.55, 0.60, 0.70, 0.85), fmt_axis(disp_min_max * frac))
                 end
 
-                local bar_step = gw / 60
-                local hovered_60 = nil
+                local slots = math.max(12, ev_count)
+                local bar_step = gw / slots
+                local hovered_ev = nil
                 local mp = io.MousePos
-                if imgui.IsWindowHovered() and mp.x >= gx0 and mp.x <= gx0 + gw and mp.y >= gp.y and mp.y <= gp.y + gs.y then
-                    hovered_60 = math.max(1, math.min(60, math.floor((mp.x - gx0) / bar_step) + 1))
+                if ev_count > 0 and imgui.IsWindowHovered() and mp.x >= gx0 and mp.x <= gx0 + gw and mp.y >= gp.y and mp.y <= gp.y + gs.y then
+                    local idx_h = math.max(1, math.min(slots, math.floor((mp.x - gx0) / bar_step) + 1))
+                    if idx_h <= ev_count then hovered_ev = idx_h end
                 end
 
-                for i = 1, 60 do
-                    anim.min_bars[i] = ui.damp(anim.min_bars[i] or 0.0, min_vals[i], 11.0, dt)
+                for i = 1, ev_count do
+                    local val = evs[i].amount or 0
+                    anim.min_bars[i] = ui.damp(anim.min_bars[i] or 0.0, val, 11.0, dt)
                     local frac = math.min(1.0, anim.min_bars[i] / disp_min_max)
-                    local bh = math.max(2.0, frac * gh)
-                    local x1 = gx0 + (i - 1) * bar_step + 1.0
-                    local x2 = math.max(x1 + 1.5, gx0 + i * bar_step - 1.5)
+                    local bh = math.max(3.0, frac * gh)
+                    local x1 = gx0 + (i - 1) * bar_step + 1.5
+                    local x2 = math.max(x1 + 2.5, gx0 + i * bar_step - 1.5)
                     local y1 = gy1 - bh
-                    local is_hov = (hovered_60 == i)
+                    local is_hov = (hovered_ev == i)
                     local bar_col = is_hov and ui.col32(1.0, 1.0, 1.0, 0.95) or ui.col32(ar, ag, ab, 0.92)
                     draw:AddRectFilled(imgui.ImVec2(x1, y1), imgui.ImVec2(x2, gy1), bar_col, 2.0)
                     if is_hov then
@@ -2425,17 +2441,20 @@ imgui.OnFrame(
                     end
                 end
 
-                draw:AddText(imgui.ImVec2(gx0, gy1 + 2), ui.col32(0.50, 0.55, 0.65, 0.85), "-60m")
-                draw:AddText(imgui.ImVec2(gx0 + gw * 0.5 - 12, gy1 + 2), ui.col32(0.50, 0.55, 0.65, 0.85), "-30m")
-                draw:AddText(imgui.ImVec2(gx0 + gw - 36, gy1 + 2), ui.col32(0.50, 0.55, 0.65, 0.85), u8"Сейчас")
+                if ev_count == 0 then
+                    local empty_s = u8"Ожидание первой прибавки денег..."
+                    local ets = imgui.CalcTextSize(empty_s)
+                    draw:AddText(imgui.ImVec2(gx0 + (gw - ets.x) * 0.5, gy0 + (gh - ets.y) * 0.5), ui.col32(0.50, 0.55, 0.65, 0.80), empty_s)
+                else
+                    draw:AddText(imgui.ImVec2(gx0, gy1 + 2), ui.col32(0.50, 0.55, 0.65, 0.85), tostring(evs[1].time or ""))
+                    draw:AddText(imgui.ImVec2(gx0 + gw - 48, gy1 + 2), ui.col32(0.50, 0.55, 0.65, 0.85), tostring(evs[ev_count].time or ""))
+                end
 
-                if hovered_60 then
-                    local ep = cur_min_ep - (60 - hovered_60)
-                    local tm_str = os.date("%H:%M", ep * 60)
-                    local val = min_vals[hovered_60] or 0
+                if hovered_ev and evs[hovered_ev] then
+                    local ev_item = evs[hovered_ev]
                     imgui.BeginTooltip()
-                    imgui.TextDisabled("%s", tm_str)
-                    imgui.TextColored(imgui.ImVec4(0.25, 0.90, 0.52, 1.0), "%s", format_signed_money(val))
+                    imgui.TextDisabled("%s", tostring(ev_item.time or "") .. " · " .. u8(tostring(ev_item.src or "")))
+                    imgui.TextColored(imgui.ImVec4(0.25, 0.90, 0.52, 1.0), "%s", format_signed_money(ev_item.amount or 0))
                     imgui.EndTooltip()
                 end
                 imgui.EndChild()
@@ -3196,59 +3215,98 @@ end
 local function scan_screens_dirs()
     local dirs = {}
     local seen_d = {}
-    local function add_dir(d)
-        if not d or d == "" then return end
+    local function add_root(base)
+        if not base or base == "" then return end
+        for _, sub in ipairs({
+            "\\GTA San Andreas User Files\\SAMP\\arizona\\screens",
+            "\\GTA San Andreas User Files\\SAMP\\screens"
+        }) do
+            local d = base .. sub
+            local k = d:lower()
+            if not seen_d[k] and doesDirectoryExist(d) then
+                seen_d[k] = true
+                table.insert(dirs, d)
+            end
+        end
+    end
+    if type(getFolderPath) == "function" then
+        local ok_d, d = pcall(getFolderPath, 0x05)
+        if ok_d and type(d) == "string" and d ~= "" then
+            add_root(d)
+        end
+    end
+    local up = os.getenv("USERPROFILE") or ""
+    if up ~= "" then
+        add_root(up .. "\\Documents")
+        add_root(up .. "\\OneDrive\\Documents")
+        add_root(up .. "\\OneDrive\\" .. cp1251("Документы"))
+    end
+    local wd = getWorkingDirectory()
+    for _, rel in ipairs({ "\\..\\SAMP\\arizona\\screens", "\\..\\SAMP\\screens", "\\screens" }) do
+        local d = wd .. rel
         local k = d:lower()
         if not seen_d[k] and doesDirectoryExist(d) then
             seen_d[k] = true
             table.insert(dirs, d)
         end
     end
-    if type(getFolderPath) == "function" then
-        local ok_d, d = pcall(getFolderPath, 0x05)
-        if ok_d and type(d) == "string" and d ~= "" then
-            add_dir(d .. "\\GTA San Andreas User Files\\SAMP\\screens")
-        end
-    end
-    local up = os.getenv("USERPROFILE") or ""
-    if up ~= "" then
-        add_dir(up .. "\\Documents\\GTA San Andreas User Files\\SAMP\\screens")
-        add_dir(up .. "\\OneDrive\\Documents\\GTA San Andreas User Files\\SAMP\\screens")
-    end
-    local wd = getWorkingDirectory()
-    add_dir(wd .. "\\..\\SAMP\\screens")
-    add_dir(wd .. "\\screens")
     return dirs
+end
+
+local function scan_files_recursive(dir, depth, out)
+    if depth > 2 then return end
+    local fdata = ffi.new("NAI_WIN32_FIND_DATAA")
+    local h = k32.FindFirstFileA(dir .. "\\*", fdata)
+    if h == nil or ffi.cast("intptr_t", h) == -1 then return end
+    local subdirs = {}
+    repeat
+        local fn = ffi.string(fdata.cFileName)
+        if fn ~= "." and fn ~= ".." then
+            local is_dir = (bit.band(tonumber(fdata.dwFileAttributes) or 0, 16) ~= 0)
+            local full = dir .. "\\" .. fn
+            if is_dir then
+                table.insert(subdirs, full)
+            else
+                local low = fn:lower()
+                if low:find("%.png$") or low:find("%.jpg$") or low:find("%.jpeg$") or low:find("%.bmp$") then
+                    local mt = tonumber(fdata.ftLastWriteTime.dwHighDateTime) * 4294967296.0 + tonumber(fdata.ftLastWriteTime.dwLowDateTime)
+                    out[full] = mt
+                end
+            end
+        end
+    until k32.FindNextFileA(h, fdata) == 0
+    k32.FindClose(h)
+    for _, sd in ipairs(subdirs) do
+        scan_files_recursive(sd, depth + 1, out)
+    end
 end
 
 local function list_dir_files_meta(dirs)
     local out = {}
-    local use_w32 = ensure_win_find()
-    for _, dir in ipairs(dirs) do
-        if use_w32 then
-            local fdata = ffi.new("NAI_WIN32_FIND_DATAA")
-            local h = k32.FindFirstFileA(dir .. "\\*", fdata)
-            if h ~= nil and ffi.cast("intptr_t", h) ~= -1 then
-                repeat
-                    local fn = ffi.string(fdata.cFileName)
-                    local low = fn:lower()
-                    if low:find("%.png$") or low:find("%.jpg$") or low:find("%.jpeg$") or low:find("%.bmp$") then
-                        local mt = tonumber(fdata.ftLastWriteTime.dwHighDateTime) * 4294967296.0 + tonumber(fdata.ftLastWriteTime.dwLowDateTime)
-                        out[dir .. "\\" .. fn] = mt
-                    end
-                until k32.FindNextFileA(h, fdata) == 0
-                k32.FindClose(h)
-            end
-        elseif type(findFirstFile) == "function" then
-            local h, fn = findFirstFile(dir .. "\\*.png")
-            while h and fn do
-                out[dir .. "\\" .. fn] = 1
-                fn = findNextFile(h)
-            end
-            if h and type(findClose) == "function" then pcall(findClose, h) end
+    if ensure_win_find() then
+        for _, dir in ipairs(dirs) do
+            scan_files_recursive(dir, 0, out)
         end
     end
     return out
+end
+
+local function copy_to_ascii_temp(src_path)
+    local ext = src_path:match("(%.[^%.\\]+)$") or ".jpg"
+    local tmp_root = os.getenv("TEMP") or os.getenv("TMP") or getWorkingDirectory()
+    local dir = tmp_root .. "\\NewsAI_http"
+    if not doesDirectoryExist(dir) then pcall(createDirectory, dir) end
+    local dst = dir .. "\\_tg_scr_" .. tostring(math.floor(os.clock() * 1000)) .. ext
+    local fin = io.open(src_path, "rb")
+    if not fin then return src_path end
+    local bytes = fin:read("*a")
+    fin:close()
+    if not bytes or #bytes == 0 then return src_path end
+    local fout = io.open(dst, "wb")
+    if not fout then return src_path end
+    fout:write(bytes)
+    fout:close()
+    return dst
 end
 
 local function build_plugin_bridge()
@@ -3389,8 +3447,9 @@ local function build_plugin_bridge()
                     if found_path then break end
                 end
                 if found_path then
-                    wait(220)
-                    if cb then cb(true, found_path) end
+                    wait(240)
+                    local safe_path = copy_to_ascii_temp(found_path)
+                    if cb then cb(true, safe_path) end
                 else
                     if cb then cb(false, "SA-MP не сохранил скриншот после нажатия F8") end
                 end

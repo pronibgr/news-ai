@@ -22,6 +22,9 @@ local state = {
     bot_username = "",
     await_input = nil,
     pending_quit_at = nil,
+    auto_start_at = nil,
+    auto_retry_count = 0,
+    kb_sent_session = false,
     show_token = false,
     ui_synced = false
 }
@@ -341,6 +344,7 @@ local function handle_screenshot(chat_id)
             { name = "photo", file = path_or_err }
         }
         ctx.http.request("POST", url, nil, function(mok, mcode, mdata, mraw)
+            pcall(os.remove, path_or_err)
             if not mok or type(mdata) ~= "table" or mdata.ok ~= true then
                 send_tg_text(chat_id, "❌ Ошибка отправки фото (" .. tostring(mcode) .. "): " .. tostring(mraw))
             end
@@ -498,7 +502,11 @@ local function handle_text_message(msg)
     end
 
     local cmd = text:lower():match("^(/[%w_]+)") or text:lower()
-    if cmd == "/menu" or cmd == "/status" or text == "🏠 Меню" or cmd == "меню" then
+    if cmd == "/menu" or cmd == "/status" or cmd == "/kb" or text == "🏠 Меню" or cmd == "меню" then
+        if not state.kb_sent_session or cmd == "/kb" then
+            state.kb_sent_session = true
+            send_tg_text(chat_id, "⌨️ Панель быстрого доступа:", BOTTOM_REPLY_KB)
+        end
         local txt, kb = build_main_menu_view()
         send_tg_text(chat_id, txt, kb)
     elseif cmd == "/stats" or text == "📊 Статистика" or cmd == "статистика" then
@@ -570,11 +578,13 @@ local function stop_bot()
     state.await_input = nil
 end
 
-local function start_bot()
+local function start_bot(is_auto)
     local tok = tostring(cfg.bot_token or ""):match("^%s*(.-)%s*$")
     if tok == "" then
         state.last_error = "Укажите токен Telegram бота"
-        ctx.toast("Telegram Control", "Сначала введите токен бота.", { kind = "warn", duration = 4.0 })
+        if not is_auto then
+            ctx.toast("Telegram Control", "Сначала введите токен бота.", { kind = "warn", duration = 4.0 })
+        end
         return
     end
     if state.starting or state.running then return end
@@ -589,22 +599,30 @@ local function start_bot()
         if ok and type(res) == "table" then
             state.bot_username = tostring(res.username or "")
             state.running = true
+            state.auto_retry_count = 0
             state.next_poll_at = os.clock() + 0.1
             state.last_error = ""
             if cfg.owner_chat_id == "" then
-                ctx.toast("Telegram Бот запущен", "Перейдите к @" .. state.bot_username .. " и отправьте команду /start для привязки.", {
+                ctx.chat_log(0x22C55E, "[NewsAI] Telegram бот @%s успешно инициализирован! Напишите ему /start.", state.bot_username)
+                ctx.toast("Telegram Бот инициализирован", "Перейдите к @" .. state.bot_username .. " и отправьте /start для привязки.", {
                     kind = "success",
                     duration = 8.0
                 })
             else
-                ctx.toast("Telegram Бот запущен", "@" .. state.bot_username .. " активен (" .. tostring(cfg.owner_label or cfg.owner_chat_id) .. ").", {
+                ctx.chat_log(0x22C55E, "[NewsAI] Telegram бот @%s успешно инициализирован и запущен!", state.bot_username)
+                ctx.toast("Telegram Бот инициализирован", "@" .. state.bot_username .. " успешно запущен (" .. tostring(cfg.owner_label or cfg.owner_chat_id) .. ").", {
                     kind = "success",
                     duration = 4.5
                 })
             end
         else
             state.last_error = "Ошибка запуска (" .. tostring(code) .. "): " .. tostring(err)
-            ctx.toast("Ошибка запуска TG", state.last_error, { kind = "error", duration = 5.5 })
+            if is_auto and (state.auto_retry_count or 0) < 3 then
+                state.auto_retry_count = (state.auto_retry_count or 0) + 1
+                state.auto_start_at = os.clock() + 6.0
+            else
+                ctx.toast("Ошибка запуска TG", state.last_error, { kind = "error", duration = 5.5 })
+            end
         end
     end, 15)
 end
@@ -631,12 +649,17 @@ function M.on_load(plugin_ctx)
     ctx = plugin_ctx
     cfg = ctx.load_config(default_cfg())
     state.ui_synced = false
+    state.kb_sent_session = false
+    state.auto_retry_count = 0
     if cfg.auto_start and tostring(cfg.bot_token or "") ~= "" then
-        start_bot()
+        state.auto_start_at = os.clock() + 5.0
+    else
+        state.auto_start_at = nil
     end
 end
 
 function M.on_unload()
+    state.auto_start_at = nil
     stop_bot()
 end
 
@@ -645,6 +668,12 @@ function M.on_tick()
         state.pending_quit_at = nil
         ctx.quit_game()
         return
+    end
+    if state.auto_start_at and os.clock() >= state.auto_start_at then
+        state.auto_start_at = nil
+        if not state.running and not state.starting and cfg.auto_start then
+            start_bot(true)
+        end
     end
     if state.running and not state.poll_inflight and os.clock() >= (state.next_poll_at or 0) then
         poll_once()
@@ -741,6 +770,9 @@ function M.on_render(avail_w, avail_h, pctx)
             else
                 ui.dot_label(u8("Запущен (" .. btxt .. ") · Ожидает /start"), { 0.96, 0.72, 0.26, 1.0 }, true)
             end
+        elseif state.auto_start_at then
+            local left = math.max(1, math.ceil(state.auto_start_at - os.clock()))
+            ui.dot_label(u8("Автозапуск через " .. tostring(left) .. " сек..."), { ar, ag, ab, 1.0 }, true)
         elseif state.starting then
             ui.dot_label(u8"Подключение к Telegram API...", { ar, ag, ab, 1.0 }, true)
         else
@@ -791,7 +823,8 @@ function M.on_render(avail_w, avail_h, pctx)
                 bg = { ar, ag, ab, 0.90 },
                 bg_hover = { math.min(1, ar + 0.08), math.min(1, ag + 0.08), math.min(1, ab + 0.08), 1.0 }
             }) then
-                start_bot()
+                state.auto_start_at = nil
+                start_bot(false)
             end
         end
 
