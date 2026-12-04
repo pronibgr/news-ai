@@ -191,6 +191,22 @@ function M.draw_nav_icon(dl, kind, cx, cy, col)
         dl:AddCircleFilled(imgui.ImVec2(cx, cy - 4.2), 2.1, col, 12)
         dl:AddCircleFilled(imgui.ImVec2(cx - 4.4, cy + 3.6), 2.0, col, 12)
         dl:AddCircleFilled(imgui.ImVec2(cx + 4.4, cy + 3.6), 2.0, col, 12)
+    elseif kind == "plugins" then
+        dl:AddRect(imgui.ImVec2(cx - 5.5, cy - 5.5), imgui.ImVec2(cx - 1.0, cy - 1.0), col, 1.3, nil, 1.2)
+        dl:AddRect(imgui.ImVec2(cx + 1.0, cy - 5.5), imgui.ImVec2(cx + 5.5, cy - 1.0), col, 1.3, nil, 1.2)
+        dl:AddRect(imgui.ImVec2(cx - 5.5, cy + 1.0), imgui.ImVec2(cx - 1.0, cy + 5.5), col, 1.3, nil, 1.2)
+        dl:AddRectFilled(imgui.ImVec2(cx + 1.5, cy + 1.5), imgui.ImVec2(cx + 5.8, cy + 5.8), col, 1.3)
+    elseif kind == "plus" then
+        dl:AddLine(imgui.ImVec2(cx - 5.5, cy), imgui.ImVec2(cx + 5.5, cy), col, 1.8)
+        dl:AddLine(imgui.ImVec2(cx, cy - 5.5), imgui.ImVec2(cx, cy + 5.5), col, 1.8)
+    elseif kind == "telegram" then
+        dl:AddTriangleFilled(
+            imgui.ImVec2(cx + 6.0, cy - 4.5),
+            imgui.ImVec2(cx - 6.0, cy - 0.5),
+            imgui.ImVec2(cx + 1.5, cy + 5.5),
+            col
+        )
+        dl:AddLine(imgui.ImVec2(cx - 1.5, cy + 2.0), imgui.ImVec2(cx + 5.5, cy - 4.2), M.col32(0.08, 0.10, 0.14, 0.9), 1.3)
     elseif kind == "about" then
         dl:AddCircle(imgui.ImVec2(cx, cy), 5.5, col, 18, 1.2)
         dl:AddCircleFilled(imgui.ImVec2(cx, cy - 2.3), 1.0, col, 10)
@@ -941,6 +957,299 @@ function M.dot_label(text, rgba, filled, dot_rgba)
         imgui.Dummy(imgui.ImVec2(dr * 2.0 + 8.0 + ts.x, lh))
     else
         imgui.Dummy(imgui.ImVec2(dr * 2.0 + 2.0, lh))
+    end
+end
+
+local scroll_anim = {}
+local toast_queue = {}
+local toast_seq = 0
+
+function M.smooth_scroll(id, step_px)
+    local io = imgui.GetIO()
+    local dt = math.min(0.05, math.max(0.001, io.DeltaTime))
+    local now = os.clock()
+    local cur_y = imgui.GetScrollY()
+    local max_y = imgui.GetScrollMaxY()
+    local st = scroll_anim[id]
+
+    if not st or (st.last_seen and (now - st.last_seen) > 0.35) then
+        st = { cur = cur_y, target = cur_y, last_applied = nil, last_seen = now }
+        scroll_anim[id] = st
+    else
+        st.last_seen = now
+        if st.last_applied ~= nil then
+            local expected = math.max(0.0, math.min(max_y, st.last_applied))
+            if math.abs(cur_y - expected) > 2.5 then
+                st.cur = cur_y
+                st.target = cur_y
+            end
+        end
+    end
+
+    if max_y > 0.5 then
+        local hov_flags = (imgui.HoveredFlags and imgui.HoveredFlags.ChildWindows) or 1
+        if imgui.IsWindowHovered(hov_flags) and math.abs(io.MouseWheel) > 0.001 then
+            st.target = math.max(0.0, math.min(max_y, st.target - io.MouseWheel * (step_px or 72.0)))
+        end
+    else
+        st.target = 0.0
+    end
+
+    st.target = math.max(0.0, math.min(max_y, st.target))
+    st.cur = M.damp(st.cur, st.target, 16.0, dt)
+    if math.abs(st.cur - st.target) < 0.25 then
+        st.cur = st.target
+    end
+    st.cur = math.max(0.0, math.min(max_y, st.cur))
+    imgui.SetScrollY(st.cur)
+    st.last_applied = st.cur
+end
+
+function M.icon_trash_btn(id, size, opts)
+    opts = opts or {}
+    local dt = imgui.GetIO().DeltaTime
+    local p = imgui.GetCursorScreenPos()
+    local dl = imgui.GetWindowDrawList()
+    local ap = theme_anim.apple
+    local dat = get_anim("tbtn_" .. id)
+
+    local clicked = imgui.InvisibleButton("##tbtn_" .. id, imgui.ImVec2(size, size))
+    local hovered = imgui.IsItemHovered()
+    local held = imgui.IsItemActive()
+    local confirm = opts.confirm == true
+
+    dat.hover = M.damp(dat.hover, hovered and 1.0 or 0.0, 16.0, dt)
+    dat.press = M.damp(dat.press, held and 1.0 or 0.0, 22.0, dt)
+    dat.val   = M.damp(dat.val or 0.0, confirm and 1.0 or 0.0, 14.0, dt)
+
+    local pad = dat.press * 1.0
+    local p1 = imgui.ImVec2(p.x + pad, p.y + pad)
+    local p2 = imgui.ImVec2(p.x + size - pad, p.y + size - pad)
+    local rad = M.lerp(6.0, 9.0, ap)
+    local a_mul = opts.alpha or 1.0
+
+    local bg_norm = ap > 0.5 and { 0.17, 0.17, 0.20, 0.92 } or { 0.14, 0.12, 0.16, 0.94 }
+    local bg_hov = { 0.86, 0.26, 0.28, 0.28 + dat.val * 0.56 }
+    local bg_t = math.max(dat.hover, dat.val)
+    dl:AddRectFilled(p1, p2, M.lerp_col32(bg_norm, bg_hov, bg_t, a_mul), rad)
+
+    local brd_a = M.lerp(0.24 + bg_t * 0.55, 0.12 + bg_t * 0.42, ap) * a_mul
+    dl:AddRect(p1, p2, M.col32(0.92, 0.32, 0.34, brd_a), rad, nil, 1.0)
+
+    local cx = p.x + size * 0.5
+    local cy = p.y + size * 0.5
+    local ico_col = M.lerp_col32({ 0.80, 0.72, 0.76, 0.92 }, { 1.0, 0.96, 0.96, 1.0 }, bg_t, a_mul)
+
+    if confirm then
+        local r = size * 0.22
+        dl:AddLine(imgui.ImVec2(cx - r, cy + 0.5), imgui.ImVec2(cx - r * 0.2, cy + r * 0.8), ico_col, 1.75)
+        dl:AddLine(imgui.ImVec2(cx - r * 0.2, cy + r * 0.8), imgui.ImVec2(cx + r * 1.1, cy - r * 0.7), ico_col, 1.75)
+    else
+        local w = size * 0.22
+        local h = size * 0.26
+        dl:AddLine(imgui.ImVec2(cx - w - 1.5, cy - h + 1.0), imgui.ImVec2(cx + w + 1.5, cy - h + 1.0), ico_col, 1.4)
+        dl:AddLine(imgui.ImVec2(cx - w * 0.45, cy - h - 1.2), imgui.ImVec2(cx + w * 0.45, cy - h - 1.2), ico_col, 1.4)
+        dl:AddRect(imgui.ImVec2(cx - w + 0.5, cy - h + 2.0), imgui.ImVec2(cx + w - 0.5, cy + h), ico_col, 1.5, nil, 1.3)
+        dl:AddLine(imgui.ImVec2(cx - w * 0.32, cy - h * 0.15), imgui.ImVec2(cx - w * 0.32, cy + h * 0.65), ico_col, 1.1)
+        dl:AddLine(imgui.ImVec2(cx + w * 0.32, cy - h * 0.15), imgui.ImVec2(cx + w * 0.32, cy + h * 0.65), ico_col, 1.1)
+    end
+
+    if hovered and opts.tooltip then
+        imgui.BeginTooltip()
+        imgui.TextUnformatted(opts.tooltip)
+        imgui.EndTooltip()
+    end
+
+    return clicked
+end
+
+function M.back_button(id, width, height, label, opts)
+    opts = opts or {}
+    local w = width or 106
+    local h = height or 30
+    local dt = imgui.GetIO().DeltaTime
+    local p = imgui.GetCursorScreenPos()
+    local dl = imgui.GetWindowDrawList()
+    local dat = get_anim("back_" .. id)
+    local ap = theme_anim.apple
+    local ar, ag, ab = M.get_accent()
+
+    local clicked = imgui.InvisibleButton("##back_" .. id, imgui.ImVec2(w, h))
+    local hovered = imgui.IsItemHovered()
+    local held = imgui.IsItemActive()
+
+    dat.hover = M.damp(dat.hover, hovered and 1.0 or 0.0, 16.0, dt)
+    dat.press = M.damp(dat.press, held and 1.0 or 0.0, 22.0, dt)
+
+    local pad = dat.press * 1.1
+    local p1 = imgui.ImVec2(p.x + pad, p.y + pad)
+    local p2 = imgui.ImVec2(p.x + w - pad, p.y + h - pad)
+    local rad = math.min(M.lerp(7.0, 10.0, ap), h * 0.5)
+
+    local bg_norm = ap > 0.5 and { 0.18, 0.18, 0.21, 0.92 } or { 0.11, 0.14, 0.20, 0.95 }
+    local bg_hov  = { ar, ag, ab, 0.30 }
+    dl:AddRectFilled(p1, p2, M.lerp_col32(bg_norm, bg_hov, dat.hover), rad)
+    local brd_a = M.lerp(0.22 + dat.hover * 0.50, 0.10 + dat.hover * 0.20, ap)
+    dl:AddRect(p1, p2, M.col32(ar, ag, ab, brd_a), rad, nil, 1.0)
+
+    local shift_x = dat.hover * 2.0
+    local cy = p.y + h * 0.5
+    local ax = p.x + 15.0 - shift_x
+    local txt_col = M.lerp_col32({ 0.86, 0.90, 0.96, 0.95 }, { 1.0, 1.0, 1.0, 1.0 }, dat.hover)
+    dl:AddLine(imgui.ImVec2(ax, cy), imgui.ImVec2(ax + 9.0, cy), txt_col, 1.5)
+    dl:AddLine(imgui.ImVec2(ax, cy), imgui.ImVec2(ax + 4.0, cy - 4.0), txt_col, 1.5)
+    dl:AddLine(imgui.ImVec2(ax, cy), imgui.ImVec2(ax + 4.0, cy + 4.0), txt_col, 1.5)
+
+    local lbl = label or "Назад"
+    local ts = imgui.CalcTextSize(lbl)
+    dl:AddText(imgui.ImVec2(p.x + 30.0, p.y + (h - ts.y) * 0.5), txt_col, lbl)
+    return clicked
+end
+
+function M.draw_plugin_icon(dl, p1, p2, kind, opts)
+    opts = opts or {}
+    local ap = theme_anim.apple
+    local ar, ag, ab = M.get_accent()
+    local rad = M.lerp(9.0, 12.0, ap)
+
+    if opts.tex then
+        dl:AddRectFilled(p1, p2, M.col32(0.08, 0.10, 0.14, 0.90), rad)
+        dl:AddImageRounded(opts.tex, p1, p2, imgui.ImVec2(0, 0), imgui.ImVec2(1, 1), M.col32(1, 1, 1, 1), rad, 15)
+        dl:AddRect(p1, p2, M.col32(1.0, 1.0, 1.0, M.lerp(0.10, 0.14, ap)), rad, nil, 1.0)
+        return
+    end
+
+    local cx = (p1.x + p2.x) * 0.5
+    local cy = (p1.y + p2.y) * 0.5
+    local bg = opts.bg or { ar, ag, ab, 0.18 }
+    local brd = opts.border or { ar, ag, ab, M.lerp(0.42, 0.28, ap) }
+    dl:AddRectFilled(p1, p2, M.col32(bg[1], bg[2], bg[3], bg[4] or 0.20), rad)
+    dl:AddRect(p1, p2, M.col32(brd[1], brd[2], brd[3], brd[4] or 0.35), rad, nil, 1.0)
+
+    local ic = opts.icon_col or { math.min(1, ar + 0.18), math.min(1, ag + 0.18), math.min(1, ab + 0.18), 1.0 }
+    local col = M.col32(ic[1], ic[2], ic[3], ic[4] or 1.0)
+    M.draw_nav_icon(dl, kind or "plugins", cx, cy, col)
+end
+
+function M.push_toast(title, text, opts)
+    opts = opts or {}
+    toast_seq = toast_seq + 1
+    table.insert(toast_queue, {
+        id = toast_seq,
+        title = tostring(title or "NewsAI"),
+        text = tostring(text or ""),
+        kind = opts.kind or "info",
+        duration = tonumber(opts.duration) or 5.5,
+        created_at = os.clock(),
+        alpha = 0.0,
+        dismissed = false
+    })
+    while #toast_queue > 4 do
+        table.remove(toast_queue, 1)
+    end
+end
+
+function M.has_toasts()
+    return #toast_queue > 0
+end
+
+function M.render_toasts(anchor_rect)
+    if #toast_queue == 0 then return end
+    local io = imgui.GetIO()
+    local dt = math.min(0.05, math.max(0.001, io.DeltaTime))
+    local sw, sh = io.DisplaySize.x, io.DisplaySize.y
+    local ar, ag, ab = M.get_accent()
+    local ap = theme_anim.apple
+    local now = os.clock()
+
+    local t_w = 348.0
+    local lh = imgui.GetTextLineHeight()
+    local wrap_w = t_w - 42.0
+
+    local right_x = sw - 18.0
+    local bottom_y = sh - 18.0
+    if type(anchor_rect) == "table" and anchor_rect.open then
+        right_x = math.min(sw - 14.0, (anchor_rect.x + anchor_rect.w) - 16.0)
+        bottom_y = math.min(sh - 14.0, (anchor_rect.y + anchor_rect.h) - 16.0)
+    end
+    if type(anchor_rect) == "table" and anchor_rect.reserve_bottom then
+        bottom_y = math.min(bottom_y, anchor_rect.reserve_bottom)
+    end
+
+    local no_bg = (imgui.WindowFlags and imgui.WindowFlags.NoBackground) or 128
+    local flags = imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize +
+                  imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollbar +
+                  imgui.WindowFlags.NoFocusOnAppearing + no_bg
+
+    local cursor_y = bottom_y
+    local i = #toast_queue
+    while i >= 1 do
+        local t = toast_queue[i]
+        local expired = t.dismissed or ((now - t.created_at) >= t.duration)
+        t.alpha = M.damp(t.alpha, expired and 0.0 or 1.0, 12.0, dt)
+        if expired and t.alpha <= 0.02 then
+            table.remove(toast_queue, i)
+        else
+            local ts = imgui.CalcTextSize(t.text)
+            local lines = math.max(1, math.ceil((ts.x + 12.0) / wrap_w))
+            for _ in t.text:gmatch("\n") do lines = lines + 1 end
+            local t_h = math.max(66.0, 38.0 + lines * (lh + 2.0))
+            local pos_x = math.max(14.0, right_x - t_w)
+            local slide = (1.0 - t.alpha) * 14.0
+            local pos_y = math.max(14.0, cursor_y - t_h + slide)
+            cursor_y = pos_y - 10.0
+
+            imgui.SetNextWindowPos(imgui.ImVec2(pos_x, pos_y), imgui.Cond.Always)
+            imgui.SetNextWindowSize(imgui.ImVec2(t_w, t_h), imgui.Cond.Always)
+
+            imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, t.alpha)
+            imgui.PushStyleVarFloat(imgui.StyleVar.WindowBorderSize, 0.0)
+            imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(14, 10))
+            imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0, 0, 0, 0))
+
+            if imgui.Begin("##NewsAIToast_" .. t.id, nil, flags) then
+                local dl = imgui.GetWindowDrawList()
+                local wp = imgui.GetWindowPos()
+                local ws = imgui.GetWindowSize()
+
+                local dot_rgb = { ar, ag, ab }
+                if t.kind == "success" then
+                    dot_rgb = { 0.22, 0.88, 0.50 }
+                elseif t.kind == "warn" then
+                    dot_rgb = { 0.94, 0.72, 0.30 }
+                elseif t.kind == "error" then
+                    dot_rgb = { 0.94, 0.34, 0.36 }
+                end
+
+                local rad = M.lerp(11.0, 15.0, ap)
+                M.draw_smooth_box(
+                    dl, wp, imgui.ImVec2(wp.x + ws.x, wp.y + ws.y),
+                    rad,
+                    ap > 0.5 and M.col32(0.11, 0.115, 0.135, 0.96) or M.col32(0.06, 0.075, 0.105, 0.96),
+                    M.col32(dot_rgb[1], dot_rgb[2], dot_rgb[3], 0.48),
+                    1.05,
+                    dot_rgb,
+                    0.18
+                )
+
+                dl:AddCircleFilled(imgui.ImVec2(wp.x + 18, wp.y + 18), 4.0, M.col32(dot_rgb[1], dot_rgb[2], dot_rgb[3], 0.98), 16)
+                dl:AddText(imgui.ImVec2(wp.x + 28, wp.y + 11), M.col32(0.95, 0.96, 0.99, 1.0), t.title)
+
+                imgui.SetCursorPos(imgui.ImVec2(ws.x - 30, 8))
+                if M.icon_close_btn("toast_x_" .. t.id, 19, { circle = true }) then
+                    t.dismissed = true
+                end
+
+                imgui.SetCursorPos(imgui.ImVec2(14, 31))
+                imgui.PushTextWrapPos(t_w - 28)
+                imgui.TextColored(imgui.ImVec4(0.76, 0.80, 0.88, 1.0), "%s", t.text)
+                imgui.PopTextWrapPos()
+            end
+            imgui.End()
+            imgui.PopStyleColor()
+            imgui.PopStyleVar(3)
+        end
+        i = i - 1
     end
 end
 

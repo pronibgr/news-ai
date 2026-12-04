@@ -46,7 +46,7 @@ end
 local has_dkjson, dkjson = pcall(require, 'dkjson')
 
 local GITHUB_RAW_BASE = "https://raw.githubusercontent.com/pronibgr/news-ai/main/NewsAI/"
-local REQUIRED_MODULES = { "config.lua", "async_http.lua", "proxy_http.lua", "ui.lua" }
+local REQUIRED_MODULES = { "config.lua", "async_http.lua", "proxy_http.lua", "ui.lua", "plugins.lua" }
 
 local function check_modules_present()
     local mod_dir = getWorkingDirectory() .. "\\NewsAI"
@@ -58,11 +58,12 @@ local function check_modules_present()
     return true
 end
 
-local ok_cfg, cfg, ok_http, http, ok_ui, ui
+local ok_cfg, cfg, ok_http, http, ok_ui, ui, ok_plg, plugins
 if check_modules_present() then
-    ok_cfg, cfg   = pcall(require, 'NewsAI.config')
-    ok_http, http = pcall(require, 'NewsAI.async_http')
-    ok_ui, ui     = pcall(require, 'NewsAI.ui')
+    ok_cfg, cfg     = pcall(require, 'NewsAI.config')
+    ok_http, http   = pcall(require, 'NewsAI.async_http')
+    ok_ui, ui       = pcall(require, 'NewsAI.ui')
+    ok_plg, plugins = pcall(require, 'NewsAI.plugins')
 end
 
 if not (ok_cfg and ok_http and ok_ui and cfg and http and ui) then
@@ -205,7 +206,14 @@ local state = {
     confirm_learn_clear_until = 0.0,
     stats_day_idx = nil,
     anti_admin_triggered = false,
-    api_warn_msg = nil
+    api_warn_msg = nil,
+    main_win_rect = { open = false, x = 0, y = 0, w = 0, h = 0 },
+    last_check_alert_at = 0.0,
+    last_disc_alert_at = 0.0,
+    last_gamestate = nil,
+    last_pos = nil,
+    last_interior = nil,
+    spawned_at = 0.0
 }
 
 local anim = {
@@ -443,6 +451,9 @@ function onScriptTerminate(scr, quitGame)
         if session.stats_dirty then
             pcall(cfg.save_stats)
             session.stats_dirty = false
+        end
+        if ok_plg and plugins and plugins.shutdown then
+            pcall(plugins.shutdown, quitGame)
         end
     end
 end
@@ -918,6 +929,15 @@ local function start_ai_edit(raw_text, bypass_cache)
         state.ad_ai_text = cached_res
         imgui.StrCopy(ad_input_buf, cached_res)
         state.ad_status = "Готово (из кэша)"
+        if ok_plg and plugins and plugins.emit then
+            plugins.emit("ad_ai_ready", {
+                author = state.ad_author,
+                raw = raw_text,
+                ai = cached_res,
+                from_cache = true,
+                model = "кэш"
+            })
+        end
 
         if not config.confirm_edit then
             lua_thread.create(function()
@@ -942,6 +962,15 @@ local function start_ai_edit(raw_text, bypass_cache)
             state.ad_ai_text = res_text
             state.ad_status = is_reject_text(res_text) and "Рекомендован отказ ПРО" or "Готово к отправке"
             state.api_warn_msg = nil
+            if ok_plg and plugins and plugins.emit then
+                plugins.emit("ad_ai_ready", {
+                    author = state.ad_author,
+                    raw = raw_text,
+                    ai = res_text,
+                    from_cache = false,
+                    model = used_model
+                })
+            end
         else
 
             state.ai_worker_state = "ошибка API (" .. tostring(code) .. ")"
@@ -955,6 +984,14 @@ local function start_ai_edit(raw_text, bypass_cache)
                 "AI не ответил (код %s%s). Объявление оставлено без изменений — проверьте ключ, ссылку или прокси.",
                 tostring(code), err_note
             )
+            if ok_plg and plugins and plugins.emit then
+                plugins.emit("ai_error", {
+                    code = code,
+                    error = tostring(raw_err or "API timeout / error"),
+                    model = used_model,
+                    api_type = config.ai_api_type or "gemini"
+                })
+            end
             notify_chat(config.notify_error, 0x94A3B8,
                 "[NewsAI] API недоступен (код %s). Объявление оставлено без изменений.", tostring(code))
             return
@@ -994,11 +1031,11 @@ local function run_ai_test(raw_text)
     end)
 end
 
-local function is_admin_check_message(raw_text, is_dialog)
-    if not raw_text or raw_text == "" then return false end
+local function detect_admin_signals(raw_text, is_dialog)
+    if not raw_text or raw_text == "" then return false, false, nil end
     local clean = raw_text:gsub("{%x%x%x%x%x%x}", "")
     local lower = utf8_lower(clean):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-    if lower == "" then return false end
+    if lower == "" then return false, false, nil end
 
     if not is_dialog then
         local no_ts = lower:gsub("^%[%d%d:%d%d:%d%d%]%s*", "")
@@ -1007,8 +1044,9 @@ local function is_admin_check_message(raw_text, is_dialog)
            or no_ts:find("^%[vr") or no_ts:find("^%[ad")
            or no_ts:find("^%[fam") or no_ts:find("^%[r%]")
            or no_ts:find("^%[f%]") or no_ts:find("^%[rb%]")
-           or no_ts:find("^%[fb%]") or no_ts:find("^%[b%]") then
-            return false
+           or no_ts:find("^%[fb%]") or no_ts:find("^%[b%]")
+           or no_ts:find("^%[al%]") then
+            return false, false, nil
         end
         lower = no_ts
     end
@@ -1020,21 +1058,36 @@ local function is_admin_check_message(raw_text, is_dialog)
         lower:find("%sa:") or
         lower:find("pm от") or
         lower:find("пм от") or
-        lower:find("%[a%]")
+        lower:find("%[pm%]") or
+        lower:find("%[a%]") or
+        lower:find("сообщение от администратора") or
+        lower:find("ответ администратора")
 
     local has_presence_q =
         lower:find("вы тут") or
         lower:find("вы здесь") or
         lower:find("тут ли вы") or
         lower:find("на месте") or
+        lower:find("вы на месте") or
+        lower:find("вы живы") or
         lower:find("в %/b") or
         lower:find("в /b") or
         lower:find("ответь.*%/b") or
         lower:find("ответте.*%/b") or
-        lower:find("ответ.*%/b")
+        lower:find("ответ.*%/b") or
+        lower:find("напишите в /b") or
+        lower:find("напишите в чате")
 
-    if has_admin_prefix and has_presence_q then
-        return true
+    local has_slap_or_tp =
+        lower:find("слапнул") or
+        lower:find("подкинул") or
+        lower:find("подбросил") or
+        lower:find("телепортировал") or
+        lower:find("заморозил") or
+        lower:find("вы были заморожены")
+
+    if has_admin_prefix and (has_presence_q or has_slap_or_tp) then
+        return true, true, has_slap_or_tp and "Админ-действие в чате" or "Вопрос от администратора"
     end
 
     if is_dialog and (
@@ -1042,12 +1095,34 @@ local function is_admin_check_message(raw_text, is_dialog)
         lower:find("вы здесь%?") or
         lower:find("проверка на афк") or
         lower:find("проверка на бота") or
-        (lower:find("ответил вам") and (lower:find("тут") or lower:find("здесь") or lower:find("/b")))
+        lower:find("подтвердите, что вы не бот") or
+        lower:find("пройдите проверку") or
+        (lower:find("введите капчу") and not lower:find("промокод")) or
+        (lower:find("ответил вам") and (lower:find("тут") or lower:find("здесь") or lower:find("/b") or lower:find("%?")))
     ) then
-        return true
+        return true, has_admin_prefix and true or false, "Диалог проверки"
     end
 
-    return false
+    if (not is_dialog) and has_admin_prefix and (
+        lower:find("%?") or
+        lower:find("сколько будет") or
+        lower:find("решите пример") or
+        lower:find("какой город") or
+        lower:find("какого цвета")
+    ) then
+        return true, true, "Вопрос администратора"
+    end
+
+    if has_admin_prefix then
+        return false, true, "Сообщение от администратора"
+    end
+
+    return false, false, nil
+end
+
+local function is_admin_check_message(raw_text, is_dialog)
+    local is_chk = detect_admin_signals(raw_text, is_dialog)
+    return is_chk
 end
 
 local function trigger_anti_admin(source_label, detected_text)
@@ -1062,6 +1137,13 @@ local function trigger_anti_admin(source_label, detected_text)
     print(string.format("[NewsAI] ANTI-ADMIN (%s) mode=%s: %s", tostring(source_label), tostring(config.anti_admin_mode), tostring(detected_text)))
 
     local mode = config.anti_admin_mode or "quit"
+    if ok_plg and plugins and plugins.emit then
+        plugins.emit("anti_admin", {
+            mode = mode,
+            source = source_label,
+            text = detected_text
+        })
+    end
     local delay_ms = config.anti_admin_delay_ms or 150
 
     lua_thread.create(function()
@@ -1101,11 +1183,20 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
     local is_news_dialog = clean_title_aa:find("Редакция") or clean_title_aa:find("РЕДАКЦИЯ")
         or clean_title_aa:find("Редактирование объявлений")
         or (clean_title_aa:find("Редактирование") and text:find("Объявление от"))
-    if config.anti_admin_enabled and not is_news_dialog then
+    if not is_news_dialog then
         local combined = clean_title_aa .. " " .. text:gsub("{%x%x%x%x%x%x}", "")
-        if is_admin_check_message(combined, true) then
-            trigger_anti_admin("dialog", combined)
-            return false
+        local is_chk, is_adm, reason = detect_admin_signals(combined, true)
+        if is_adm and ok_plg and plugins and plugins.emit then
+            plugins.emit("admin_message", { source = "dialog", text = combined })
+        end
+        if is_chk then
+            if ok_plg and plugins and plugins.emit then
+                plugins.emit("admin_check", { source = "dialog", reason = reason or "Диалог проверки", text = combined })
+            end
+            if config.anti_admin_enabled then
+                trigger_anti_admin("dialog", combined)
+                return false
+            end
         end
     end
 
@@ -1202,17 +1293,97 @@ function sampev.onSendPlayerSync(data)
     end
 end
 
+local function get_self_nick_id()
+    if not isSampAvailable() then return "", nil end
+    local ok_id, my_id = pcall(function()
+        local res, id = sampGetPlayerIdByCharHandle(PLAYER_PED)
+        return res and id or nil
+    end)
+    if not ok_id or my_id == nil then return "", nil end
+    local ok_n, nick = pcall(sampGetPlayerNickname, my_id)
+    return (ok_n and nick) or "", my_id
+end
+
 function sampev.onServerMessage(color, text)
     if not text or text == "" then return end
     local utf_text = encoding.UTF8(text):gsub("{%x%x%x%x%x%x}", "")
+    local lower = utf8_lower(utf_text)
 
-    if config.script_enabled and config.anti_admin_enabled and is_admin_check_message(utf_text, false) then
-        trigger_anti_admin("chat", utf_text)
-        return
+    if ok_plg and plugins and plugins.emit then
+        local is_disc =
+            lower:find("server closed the connection", 1, true) or
+            lower:find("lost connection to the server", 1, true) or
+            lower:find("you are banned from this server", 1, true) or
+            lower:find("вы были кикнуты") or
+            lower:find("сервер закрыл соединение") or
+            lower:find("соединение с сервером потеряно") or
+            lower:find("вы отключены от сервера") or
+            lower:find("превышено время ожидания") or
+            lower:find("кикнут администратором")
+        if is_disc and (os.clock() - (state.last_disc_alert_at or 0)) > 8.0 then
+            state.last_disc_alert_at = os.clock()
+            plugins.emit("disconnect", { reason = "server_message", text = utf_text })
+        end
+    end
+
+    local is_chk, is_adm, reason = detect_admin_signals(utf_text, false)
+    if is_adm and ok_plg and plugins and plugins.emit then
+        plugins.emit("admin_message", { source = "chat", text = utf_text })
+    end
+    if is_chk then
+        if ok_plg and plugins and plugins.emit then
+            plugins.emit("admin_check", { source = "chat", reason = reason or "Проверка в чате", text = utf_text })
+        end
+        if config.script_enabled and config.anti_admin_enabled then
+            trigger_anti_admin("chat", utf_text)
+            return
+        end
+    end
+
+    if ok_plg and plugins and plugins.emit and not lower:find("%[newsai%]") then
+        local my_nick, my_id = get_self_nick_id()
+        if my_id ~= nil then
+            local matched = nil
+            local no_ts = utf_text:gsub("^%[%d%d:%d%d:%d%d%]%s*", "")
+            local no_ts_low = utf8_lower(no_ts)
+
+            local at_id_pat = "@" .. tostring(my_id) .. "%f[^%d]"
+            if no_ts:find(at_id_pat) then
+                matched = "@" .. tostring(my_id)
+            end
+
+            if not matched and my_nick ~= "" then
+                local nl = utf8_lower(my_nick)
+                local at_nick = "@" .. nl
+                if no_ts_low:find(at_nick, 1, true) then
+                    matched = "@" .. my_nick
+                else
+                    local first_p = nl:match("^([^_]+)")
+                    if first_p and #first_p >= 3 and no_ts_low:find("@" .. first_p .. "%f[^%w_]") then
+                        matched = "@" .. first_p
+                    end
+                end
+
+                if not matched and not no_ts_low:find("^%[?объявлен") and not no_ts_low:find("отредактировал") then
+                    local body_only = no_ts_low:gsub("^.-%[%d+%]:%s*", "")
+                    if body_only ~= no_ts_low and body_only:find(nl, 1, true) then
+                        matched = my_nick
+                    end
+                end
+            end
+
+            if matched then
+                plugins.emit("chat_mention", {
+                    matched = matched,
+                    text = utf_text,
+                    my_nick = my_nick,
+                    my_id = my_id
+                })
+            end
+        end
     end
 
     if not config.track_bank_chat then return end
-    local lower = utf8_lower(utf_text)
 
     local is_bank_credit =
         lower:find("на ваш банковский счет") or
@@ -1496,6 +1667,25 @@ imgui.OnFrame(
         imgui.End()
         imgui.PopStyleColor()
         imgui.PopStyleVar(3)
+    end
+)
+
+imgui.OnFrame(
+    function() return ui.has_toasts and ui.has_toasts() end,
+    function()
+        local io = imgui.GetIO()
+        update_dynamic_accent(io.DeltaTime)
+        local rect = {
+            open = state.main_open[0] and state.main_win_rect.open,
+            x = state.main_win_rect.x,
+            y = state.main_win_rect.y,
+            w = state.main_win_rect.w,
+            h = state.main_win_rect.h
+        }
+        if (state.api_warn_msg ~= nil or anim.warn_alpha > 0.05) and not rect.open then
+            rect.reserve_bottom = io.DisplaySize.y - 122.0
+        end
+        ui.render_toasts(rect)
     end
 )
 
@@ -1789,7 +1979,8 @@ local NAV_ITEMS = {
     { id = 4, icon = "style",     label = "Style",     sub = "Оформление Default / Apple, цвета и HUD" },
     { id = 5, icon = "config",    label = "Config",    sub = "Настройки, таймеры, Анти-Админ и AI" },
     { id = 6, icon = "training",  label = "Training",  sub = "Автообучение и правки оператора" },
-    { id = 7, icon = "about",     label = "About",     sub = "Сведения о проекте и ссылки" }
+    { id = 7, icon = "plugins",   label = "Plugins",   sub = "Магазин плагинов и расширения" },
+    { id = 8, icon = "about",     label = "About",     sub = "Сведения о проекте и ссылки" }
 }
 
 imgui.OnFrame(
@@ -1830,6 +2021,11 @@ imgui.OnFrame(
             local dl = imgui.GetWindowDrawList()
             local wp = imgui.GetWindowPos()
             local ws = imgui.GetWindowSize()
+            state.main_win_rect.open = true
+            state.main_win_rect.x = wp.x
+            state.main_win_rect.y = wp.y
+            state.main_win_rect.w = ws.x
+            state.main_win_rect.h = ws.y
 
             local win_rad = ui.lerp(14.0, 20.0, ap)
             local bg_r = ui.lerp(0.045, 0.095, ap)
@@ -2026,7 +2222,7 @@ imgui.OnFrame(
                 imgui.Spacing()
 
                 local filter = normalize_key(ffi.string(cache_search_buf))
-                imgui.BeginChild("##CacheList", imgui.ImVec2(-1, 0), true)
+                imgui.BeginChild("##CacheList", imgui.ImVec2(-1, 0), true, imgui.WindowFlags.NoScrollWithMouse)
                 local shown = 0
                 local to_delete = nil
                 local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
@@ -2068,6 +2264,7 @@ imgui.OnFrame(
                 end
                 if to_delete then config.cache[to_delete] = nil; cfg.save() end
                 if shown == 0 then imgui.TextDisabled(u8"Кэш пуст или ничего не найдено.") end
+                if ui.smooth_scroll then ui.smooth_scroll("cache_list", 72.0) end
                 imgui.EndChild()
                 imgui.EndChild()
 
@@ -2317,7 +2514,7 @@ imgui.OnFrame(
                 imgui.PopStyleVar()
 
             elseif state.main_tab == 4 then
-                imgui.BeginChild("##VisualsBox", imgui.ImVec2(-1, 0), true)
+                imgui.BeginChild("##VisualsBox", imgui.ImVec2(-1, 0), true, imgui.WindowFlags.NoScrollWithMouse)
                 imgui.TextDisabled(u8"Стиль интерфейса")
                 local ch_st, new_st = ui.segmented("ui_style_seg", {
                     { id = "Default", label = "Default" },
@@ -2383,6 +2580,7 @@ imgui.OnFrame(
 
                 local ch, vh = ui.toggle("s_hud", "Отображать дополнительный мини-HUD слева внизу", config.show_hud)
                 if ch then config.show_hud = vh; cfg.save() end
+                if ui.smooth_scroll then ui.smooth_scroll("visuals_box", 72.0) end
                 imgui.EndChild()
 
             elseif state.main_tab == 5 then
@@ -2452,7 +2650,7 @@ imgui.OnFrame(
                 imgui.EndChild()
 
                 imgui.SameLine()
-                imgui.BeginChild("##SettingsMain", imgui.ImVec2(0, 0), true)
+                imgui.BeginChild("##SettingsMain", imgui.ImVec2(0, 0), true, imgui.WindowFlags.NoScrollWithMouse)
 
                 if state.settings_tab == 1 then
                     imgui.TextDisabled(u8"Общие настройки")
@@ -2780,6 +2978,7 @@ imgui.OnFrame(
                         imgui.PopTextWrapPos()
                     end
                 end
+                if ui.smooth_scroll then ui.smooth_scroll("settings_main", 72.0) end
                 imgui.EndChild()
 
             elseif state.main_tab == 6 then
@@ -2826,7 +3025,7 @@ imgui.OnFrame(
                 imgui.EndChild()
 
                 imgui.SameLine()
-                imgui.BeginChild("##LearnRight", imgui.ImVec2(0, 0), true)
+                imgui.BeginChild("##LearnRight", imgui.ImVec2(0, 0), true, imgui.WindowFlags.NoScrollWithMouse)
                 imgui.TextDisabled(u8("Последние исправления (" .. tostring(#config.learn_log) .. ")"))
                 imgui.Separator()
                 imgui.Spacing()
@@ -2864,10 +3063,21 @@ imgui.OnFrame(
                     end
                     if del_idx then table.remove(config.learn_log, del_idx); cfg.save() end
                 end
+                if ui.smooth_scroll then ui.smooth_scroll("learn_right", 72.0) end
                 imgui.EndChild()
 
             elseif state.main_tab == 7 then
-                imgui.BeginChild("##InfoBox", imgui.ImVec2(-1, 0), true)
+                if ok_plg and plugins and plugins.render then
+                    plugins.render(ar, ag, ab)
+                else
+                    imgui.BeginChild("##PluginsErr", imgui.ImVec2(-1, 0), true)
+                    imgui.TextColored(imgui.ImVec4(0.95, 0.38, 0.38, 1.0), u8"Модуль плагинов не найден (NewsAI/plugins.lua).")
+                    imgui.TextDisabled(u8"Перезапустите скрипт или обновите папку NewsAI с GitHub.")
+                    imgui.EndChild()
+                end
+
+            elseif state.main_tab == 8 then
+                imgui.BeginChild("##InfoBox", imgui.ImVec2(-1, 0), true, imgui.WindowFlags.NoScrollWithMouse)
                 imgui.TextColored(imgui.ImVec4(ar, ag, ab, 1.0), u8"NewsAI v1.2.0")
                 imgui.TextDisabled(u8"Умный помощник редактора СМИ (Arizona RP) на базе Gemini и OpenAI-совместимых API")
                 imgui.Spacing()
@@ -2898,7 +3108,9 @@ imgui.OnFrame(
                 imgui.BulletText(u8"Редакция по правилам ПРО через Google Gemini или OpenAI-совместимый API")
                 imgui.BulletText(u8"Автообучение на ваших правках и мгновенный локальный кэш")
                 imgui.BulletText(u8"Встроенная поддержка SOCKS5 и HTTP прокси")
+                imgui.BulletText(u8"Система горячих плагинов (Plugins) и удаленный доступ через Telegram")
                 imgui.BulletText(u8"Островок, мини-HUD, стили Default/Apple и статистика доходов")
+                if ui.smooth_scroll then ui.smooth_scroll("info_box", 72.0) end
                 imgui.EndChild()
             end
             imgui.PopStyleVar()
@@ -2910,18 +3122,252 @@ imgui.OnFrame(
     end
 )
 
+local function mask_secret(s)
+    s = tostring(s or "")
+    if #s <= 8 then return (#s > 0) and string.rep("*", #s) or "(не задан)" end
+    return s:sub(1, 4) .. "..." .. s:sub(-4)
+end
+
+local function list_dir_files(dir)
+    local out = {}
+    if not doesDirectoryExist(dir) or type(findFirstFile) ~= "function" then return out end
+    local h, fn = findFirstFile(dir .. "\\*.*")
+    while h and fn do
+        local low = fn:lower()
+        if low:find("%.png$") or low:find("%.jpg$") or low:find("%.jpeg$") or low:find("%.bmp$") then
+            out[fn] = true
+        end
+        fn = findNextFile(h)
+    end
+    if h and type(findClose) == "function" then pcall(findClose, h) end
+    return out
+end
+
+local function build_plugin_bridge()
+    return {
+        chat_log = function(color, fmt, ...)
+            notify_chat(true, color or 0x3B82F6, fmt, ...)
+        end,
+        get_stats = function()
+            local avail = cfg.get_available_days()
+            local days = {}
+            for _, dmeta in ipairs(avail) do
+                local d = cfg.ensure_day(dmeta.key)
+                table.insert(days, {
+                    key = dmeta.key,
+                    label = dmeta.label,
+                    short = dmeta.short,
+                    published = d.published,
+                    rejected = d.rejected,
+                    cash_earned = d.cash_earned,
+                    bank_earned = d.bank_earned,
+                    spent = d.spent,
+                    net_profit = d.net_profit
+                })
+            end
+            return {
+                days = days,
+                session = {
+                    published = session.published,
+                    rejected = session.rejected,
+                    cash_earned = session.cash_earned,
+                    bank_earned = session.bank_earned,
+                    spent = session.spent,
+                    net_profit = session.net_profit,
+                    cache_count = cfg.count_cache(),
+                    uptime_sec = math.max(0, os.time() - session.start_time)
+                }
+            }
+        end,
+        get_bot_state = function()
+            local nick, id = get_self_nick_id()
+            local srv = ""
+            if isSampAvailable() and type(sampGetCurrentServerAddress) == "function" then
+                local ok_s, ip, port = pcall(sampGetCurrentServerAddress)
+                if ok_s and ip then srv = tostring(ip) .. ":" .. tostring(port or "") end
+            end
+            return {
+                script_enabled = config.script_enabled,
+                auto_catch = config.auto_catch,
+                catch_mode = config.catch_mode,
+                work_in_background = config.work_in_background,
+                is_paused_by_aa = state.anti_admin_triggered,
+                my_nick = nick,
+                my_id = id,
+                server_ip = srv,
+                cash = get_current_cash() or 0,
+                per_hour = calc_per_hour(),
+                ai_api_type = config.ai_api_type or "gemini",
+                model = config.model or "gemini-3.5-flash-lite",
+                openai_model = config.openai_model or "gpt-4o-mini",
+                openai_url_mode = config.openai_url_mode or "default",
+                openai_custom_url = config.openai_custom_url or "",
+                gemini_key_masked = mask_secret(config.api_key),
+                openai_key_masked = mask_secret(config.openai_api_key),
+                proxy_enabled = config.proxy_enabled,
+                proxy_addr = config.proxy_addr
+            }
+        end,
+        set_bot_state = function(patch)
+            if type(patch) ~= "table" then return false end
+            if patch.script_enabled ~= nil then
+                config.script_enabled = (patch.script_enabled == true)
+                if not config.script_enabled then
+                    state.auto_pub_active = false
+                    state.auto_pub_paused = false
+                end
+            end
+            if patch.anti_admin_reset then
+                state.anti_admin_triggered = false
+            end
+            if patch.auto_catch ~= nil then
+                config.auto_catch = (patch.auto_catch == true)
+            end
+            if patch.ai_api_type == "gemini" or patch.ai_api_type == "openai" then
+                config.ai_api_type = patch.ai_api_type
+            end
+            if patch.api_key ~= nil then
+                config.api_key = tostring(patch.api_key)
+                safe_str_copy(api_key_buf, 256, config.api_key)
+            end
+            if patch.model ~= nil then
+                config.model = tostring(patch.model)
+            end
+            if patch.openai_api_key ~= nil then
+                config.openai_api_key = tostring(patch.openai_api_key)
+                safe_str_copy(openai_key_buf, 256, config.openai_api_key)
+            end
+            if patch.openai_model ~= nil then
+                config.openai_model = tostring(patch.openai_model)
+                safe_str_copy(openai_model_buf, 128, config.openai_model)
+            end
+            if patch.openai_url_mode ~= nil then
+                config.openai_url_mode = tostring(patch.openai_url_mode)
+            end
+            if patch.openai_custom_url ~= nil then
+                config.openai_custom_url = tostring(patch.openai_custom_url)
+                safe_str_copy(openai_url_buf, 256, config.openai_custom_url)
+            end
+            cfg.save()
+            return true
+        end,
+        take_screenshot = function(cb)
+            if _G.MONET_VERSION ~= nil then
+                if cb then cb(false, "Скриншот F8 поддерживается только на ПК") end
+                return
+            end
+            local docs = nil
+            if type(getFolderPath) == "function" then
+                local ok_d, d = pcall(getFolderPath, 0x05)
+                if ok_d and type(d) == "string" and d ~= "" then docs = d end
+            end
+            if not docs or docs == "" then
+                local up = os.getenv("USERPROFILE") or ""
+                if up ~= "" then docs = up .. "\\Documents" end
+            end
+            local sdir = docs and (docs .. "\\GTA San Andreas User Files\\SAMP\\screens") or ""
+            if sdir == "" or not doesDirectoryExist(sdir) then
+                if cb then cb(false, "Не найдена папка SAMP\\screens") end
+                return
+            end
+            local before = list_dir_files(sdir)
+            lua_thread.create(function()
+                pcall(setVirtualKeyDown, 0x77, true)
+                wait(80)
+                pcall(setVirtualKeyDown, 0x77, false)
+                local found_path = nil
+                for _ = 1, 25 do
+                    wait(120)
+                    local now_files = list_dir_files(sdir)
+                    for fn, _ in pairs(now_files) do
+                        if not before[fn] then
+                            found_path = sdir .. "\\" .. fn
+                            break
+                        end
+                    end
+                    if found_path then break end
+                end
+                if found_path then
+                    wait(180)
+                    if cb then cb(true, found_path) end
+                else
+                    if cb then cb(false, "SA-MP не сохранил скриншот после нажатия F8") end
+                end
+            end)
+        end,
+        quit_game = function()
+            state.anti_admin_triggered = true
+            lua_thread.create(function()
+                pcall(sampProcessChatInput, "/q")
+                wait(400)
+                pcall(sampDisconnectWithReason, 0)
+                if has_k32 and k32 then
+                    pcall(function() k32.TerminateProcess(k32.GetCurrentProcess(), 0) end)
+                end
+                os.exit(0)
+            end)
+        end
+    }
+end
+
 function main()
     while not isSampAvailable() do wait(100) end
     sampRegisterChatCommand("smi", function()
         state.main_open[0] = not state.main_open[0]
     end)
 
+    if ok_plg and plugins and plugins.init then
+        pcall(plugins.init, build_plugin_bridge())
+    end
+
     sampAddChatMessage(cp1251("{3B82F6}[NewsAI]{FFFFFF} v1.2.0 загружен! {3B82F6}F3{FFFFFF} или {3B82F6}/smi{FFFFFF} — меню."), 0x3B82F6)
 
     while true do
         wait(0)
         http.tick()
+        if ok_plg and plugins and plugins.tick then
+            pcall(plugins.tick)
+        end
         update_money_tracker()
+
+        if ok_plg and plugins and plugins.emit and isSampAvailable() then
+            local ok_gs, gs = pcall(sampGetGamestate)
+            if ok_gs and type(gs) == "number" then
+                if state.last_gamestate == 3 and gs ~= 3 and not state.anti_admin_triggered then
+                    if (os.clock() - (state.last_disc_alert_at or 0)) > 8.0 then
+                        state.last_disc_alert_at = os.clock()
+                        plugins.emit("disconnect", { reason = "gamestate_" .. tostring(gs), text = "Статус подключения изменился (gamestate " .. tostring(gs) .. ")" })
+                    end
+                end
+                state.last_gamestate = gs
+            end
+
+            if config.script_enabled and sampIsLocalPlayerSpawned() then
+                if state.spawned_at == 0.0 then state.spawned_at = os.clock() end
+                local cur_int = type(getActiveInterior) == "function" and getActiveInterior() or 0
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                if state.last_pos and state.last_interior == cur_int and (os.clock() - state.spawned_at) > 5.0 and not isCharInAnyCar(PLAYER_PED) then
+                    local dx = px - state.last_pos[1]
+                    local dy = py - state.last_pos[2]
+                    local dz = pz - state.last_pos[3]
+                    local d2d = math.sqrt(dx * dx + dy * dy)
+                    if (dz >= 3.2 or d2d >= 30.0) and (os.clock() - (state.last_check_alert_at or 0)) > 12.0 then
+                        state.last_check_alert_at = os.clock()
+                        local why = (dz >= 3.2) and "Подброс (/slap)" or "Резкий телепорт"
+                        plugins.emit("admin_check", {
+                            source = "physics",
+                            reason = why,
+                            text = string.format("Смещение: dXY=%.1fм, dZ=%.1fм", d2d, dz)
+                        })
+                    end
+                end
+                state.last_pos = { px, py, pz }
+                state.last_interior = cur_int
+            else
+                state.last_pos = nil
+                state.spawned_at = 0.0
+            end
+        end
         if session.stats_dirty and (os.clock() - session.last_stats_save) > 5.0 then
             session.last_stats_save = os.clock()
             session.stats_dirty = false

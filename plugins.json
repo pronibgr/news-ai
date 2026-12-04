@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "plugins": [
+    {
+      "id": "telegram_control",
+      "name": "Telegram Control",
+      "version": "1.0.0",
+      "author": "NewsAI",
+      "description": "Полный удаленный контроль бота через Telegram: уведомления об объявлениях, админах, проверках, упоминаниях и вылетах, статистика по дням, скриншоты F8, смена ИИ и закрытие игры.",
+      "icon_kind": "telegram",
+      "icon_url": "",
+      "download_url": "https://raw.githubusercontent.com/pronibgr/news-ai/main/NewsAI/plugins/telegram_control.lua"
+    }
+  ]
+}

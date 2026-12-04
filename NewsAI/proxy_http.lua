@@ -132,14 +132,18 @@ local function write_file_all(path, content)
     return true
 end
 
-local function start_curl_process(method, target_url, proxy_url, req_file, resp_file, hdr_file, err_file, timeout_sec, extra_headers)
+local function start_curl_process(method, target_url, proxy_url, req_file, resp_file, hdr_file, err_file, timeout_sec, extra_headers, opts)
+    opts = opts or {}
     local parts = {
         'curl.exe',
         '-s', '-S',
         '--max-time', tostring(timeout_sec or 15),
-        '--connect-timeout', '6',
+        '--connect-timeout', '8',
         '-X', method
     }
+    if opts.follow_redirects then
+        table.insert(parts, '-L')
+    end
     if proxy_url and proxy_url ~= "" then
         table.insert(parts, '--proxy')
         table.insert(parts, '"' .. proxy_url .. '"')
@@ -157,7 +161,22 @@ local function start_curl_process(method, target_url, proxy_url, req_file, resp_
             end
         end
     end
-    if req_file then
+    if type(opts.multipart) == "table" and #opts.multipart > 0 then
+        for _, fld in ipairs(opts.multipart) do
+            if type(fld) == "table" and fld.name then
+                local fname = tostring(fld.name):gsub('["\r\n]', '')
+                local arg_val
+                if fld.file then
+                    arg_val = fname .. '=@' .. tostring(fld.file):gsub('"', '')
+                else
+                    local vstr = tostring(fld.value or ""):gsub('"', '\\"')
+                    arg_val = fname .. '=' .. vstr
+                end
+                table.insert(parts, '-F')
+                table.insert(parts, '"' .. arg_val .. '"')
+            end
+        end
+    elseif req_file then
         table.insert(parts, '-H')
         table.insert(parts, '"Content-Type: application/json"')
         table.insert(parts, '--data-binary')
@@ -184,13 +203,13 @@ local function start_curl_process(method, target_url, proxy_url, req_file, resp_
         si = si,
         cmd_buf = cmd_buf,
         exit_code = ffi.new("uint32_t[1]", STILL_ACTIVE),
-        deadline = os.clock() + (timeout_sec or 15) + 3.0
+        deadline = os.clock() + (timeout_sec or 15) + 4.0
     }
 end
 
 local function finish_job(job, ok, code, raw)
     cleanup_files(job)
-    local parsed = ok and decode_json_safe(raw) or nil
+    local parsed = (ok and not job.raw_binary) and decode_json_safe(raw) or nil
     if job.on_complete then
         job.on_complete(ok, code or 0, parsed, raw)
     end
@@ -228,7 +247,7 @@ function M.tick()
                 job.try_http_fallback = false
                 local new_proc, perr = start_curl_process(
                     job.method, job.target_url, job.p.http_url,
-                    job.req_file, job.resp_file, job.hdr_file, job.err_file, 12, job.extra_headers
+                    job.req_file, job.resp_file, job.hdr_file, job.err_file, job.timeout_sec or 12, job.extra_headers, job.opts
                 )
                 if new_proc then
                     job.proc = new_proc
@@ -249,7 +268,8 @@ function M.tick()
     end
 end
 
-function M.request_async(method, target_url, body, proxy_raw, on_complete, extra_headers)
+function M.request_async(method, target_url, body, proxy_raw, on_complete, extra_headers, opts)
+    opts = opts or {}
     local p = nil
     if type(proxy_raw) == "string" and proxy_raw:match("%S") then
         local perr
@@ -261,23 +281,33 @@ function M.request_async(method, target_url, body, proxy_raw, on_complete, extra
     end
 
     req_seq = req_seq + 1
-    local base_dir = getWorkingDirectory() .. "\\NewsAI"
-    if not doesDirectoryExist(base_dir) then createDirectory(base_dir) end
+    local tmp_root = os.getenv("TEMP") or os.getenv("TMP")
+    local base_dir = (tmp_root and tmp_root ~= "") and (tmp_root .. "\\NewsAI_http") or (getWorkingDirectory() .. "\\NewsAI")
+    if not doesDirectoryExist(base_dir) then pcall(createDirectory, base_dir) end
 
     local id = tostring(req_seq) .. "_" .. tostring(math.floor(os.clock() * 1000))
-    local req_file  = body and (base_dir .. "\\_tmp_req_" .. id .. ".json") or nil
-    local resp_file = base_dir .. "\\_tmp_resp_" .. id .. ".json"
+    local has_multipart = (type(opts.multipart) == "table" and #opts.multipart > 0)
+    local req_file  = (body and not has_multipart) and (base_dir .. "\\_tmp_req_" .. id .. ".json") or nil
+    local resp_file = base_dir .. "\\_tmp_resp_" .. id .. ".bin"
     local hdr_file  = base_dir .. "\\_tmp_hdr_" .. id .. ".txt"
     local err_file  = base_dir .. "\\_tmp_err_" .. id .. ".txt"
 
     if req_file and not write_file_all(req_file, body) then
-        if on_complete then on_complete(false, 0, nil, "tmp_write_failed") end
-        return
+        base_dir = getWorkingDirectory() .. "\\NewsAI"
+        if not doesDirectoryExist(base_dir) then pcall(createDirectory, base_dir) end
+        req_file  = base_dir .. "\\_tmp_req_" .. id .. ".json"
+        resp_file = base_dir .. "\\_tmp_resp_" .. id .. ".bin"
+        hdr_file  = base_dir .. "\\_tmp_hdr_" .. id .. ".txt"
+        err_file  = base_dir .. "\\_tmp_err_" .. id .. ".txt"
+        if not write_file_all(req_file, body) then
+            if on_complete then on_complete(false, 0, nil, "tmp_write_failed") end
+            return
+        end
     end
 
     local use_url = p and ((p.mode == "http") and p.http_url or p.socks_url) or nil
-    local timeout_sec = (p and p.mode == "auto") and 12 or 18
-    local proc, serr = start_curl_process(method, target_url, use_url, req_file, resp_file, hdr_file, err_file, timeout_sec, extra_headers)
+    local timeout_sec = tonumber(opts.timeout) or ((p and p.mode == "auto") and 12 or 18)
+    local proc, serr = start_curl_process(method, target_url, use_url, req_file, resp_file, hdr_file, err_file, timeout_sec, extra_headers, opts)
     if not proc then
         if req_file then pcall(os.remove, req_file) end
         if on_complete then on_complete(false, 0, nil, serr or "CreateProcessA_failed") end
@@ -289,6 +319,9 @@ function M.request_async(method, target_url, body, proxy_raw, on_complete, extra
         target_url = target_url,
         p = p,
         extra_headers = extra_headers,
+        opts = opts,
+        timeout_sec = timeout_sec,
+        raw_binary = (opts.raw_binary == true),
         try_http_fallback = (p ~= nil and p.mode == "auto"),
         req_file = req_file,
         resp_file = resp_file,

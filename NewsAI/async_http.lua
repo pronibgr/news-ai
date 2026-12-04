@@ -154,7 +154,7 @@ local function finish_nb_job(job, ok, code, raw_body, err_msg)
     end
     if job.on_complete then
         if ok then
-            local parsed = decode_json_safe(raw_body)
+            local parsed = job.raw_binary and nil or decode_json_safe(raw_body)
             pcall(job.on_complete, true, code or 0, parsed, raw_body)
         else
             pcall(job.on_complete, false, code or 0, nil, err_msg or "http_error")
@@ -321,8 +321,16 @@ function M.tick()
     step_nb_jobs()
 end
 
-function M.request(method, url, json_body, on_complete, extra_headers)
-    if M._proxy_enabled then
+function M.request(method, url, json_body, on_complete, extra_headers, opts)
+    opts = opts or {}
+    local use_proxy = M._proxy_enabled
+    if opts.bypass_proxy == true then
+        use_proxy = false
+    elseif opts.force_proxy == true then
+        use_proxy = true
+    end
+
+    if use_proxy then
         local p_addr = (M._proxy_addr or ""):match("^%s*(.-)%s*$")
         if p_addr == "" then
             if on_complete then pcall(on_complete, false, 0, nil, "proxy_addr_empty") end
@@ -331,7 +339,7 @@ function M.request(method, url, json_body, on_complete, extra_headers)
         local ok_ph, ph = pcall(require, 'NewsAI.proxy_http')
         if ok_ph and ph and ph.request_async then
             M._used_curl = true
-            ph.request_async(method, url, json_body, p_addr, on_complete, extra_headers)
+            ph.request_async(method, url, json_body, p_addr, on_complete, extra_headers, opts)
         else
             if on_complete then pcall(on_complete, false, 0, nil, "proxy_module_unavailable") end
         end
@@ -343,7 +351,7 @@ function M.request(method, url, json_body, on_complete, extra_headers)
         local ok_ph, ph = pcall(require, 'NewsAI.proxy_http')
         if ok_ph and ph and ph.request_async then
             M._used_curl = true
-            ph.request_async(method, url, json_body, nil, on_complete, extra_headers)
+            ph.request_async(method, url, json_body, nil, on_complete, extra_headers, opts)
             return
         end
     end
@@ -398,7 +406,8 @@ function M.request(method, url, json_body, on_complete, extra_headers)
         http_code = 0,
         resp_headers = {},
         body_raw = "",
-        deadline = os.clock() + 25.0,
+        raw_binary = (opts.raw_binary == true),
+        deadline = os.clock() + (tonumber(opts.timeout) or 25.0),
         on_complete = on_complete
     })
 end
