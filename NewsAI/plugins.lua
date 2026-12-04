@@ -458,7 +458,8 @@ function M.fetch_catalog(silent)
     M.catalog_loading = true
     M.catalog_error = nil
 
-    http.request("GET", CATALOG_URL, nil, function(ok, code, data, raw_err)
+    local req_url = CATALOG_URL .. "?t=" .. tostring(os.time())
+    http.request("GET", req_url, nil, function(ok, code, data, raw_err)
         M.catalog_loading = false
         if ok and code >= 200 and code < 300 and type(data) == "table" and type(data.plugins) == "table" then
             M.catalog = data.plugins
@@ -491,7 +492,10 @@ function M.install_from_catalog(item, is_update)
     init_dirs()
     M.downloading[item.id] = true
 
-    http.request("GET", item.download_url, nil, function(ok, code, _, raw)
+    local dl_url = tostring(item.download_url)
+    local sep = dl_url:find("?", 1, true) and "&" or "?"
+    dl_url = dl_url .. sep .. "t=" .. tostring(os.time())
+    http.request("GET", dl_url, nil, function(ok, code, _, raw)
         M.downloading[item.id] = nil
         if not ok or code < 200 or code >= 300 or type(raw) ~= "string" or #raw < 20 then
             ui.push_toast(u8(is_update and "Ошибка обновления" or "Ошибка установки"), u8((item.name or item.id) .. " (код " .. tostring(code) .. ")"), { kind = "error", duration = 4.5 })

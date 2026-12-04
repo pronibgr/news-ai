@@ -453,7 +453,7 @@ local function handle_text_message(msg)
             return
         else
             state.await_input = nil
-            send_tg_text(chat_id, "⌨️ Панель быстрого доступа активна.", BOTTOM_REPLY_KB)
+            state.kb_sent_session = true
             local mtxt, mkb = build_main_menu_view()
             send_tg_text(chat_id, mtxt, mkb)
             return
@@ -503,9 +503,9 @@ local function handle_text_message(msg)
 
     local cmd = text:lower():match("^(/[%w_]+)") or text:lower()
     if cmd == "/menu" or cmd == "/status" or cmd == "/kb" or text == "🏠 Меню" or cmd == "меню" then
-        if not state.kb_sent_session or cmd == "/kb" then
+        if cmd == "/kb" then
             state.kb_sent_session = true
-            send_tg_text(chat_id, "⌨️ Панель быстрого доступа:", BOTTOM_REPLY_KB)
+            send_tg_text(chat_id, "✅ Нижняя клавиатура включена.", BOTTOM_REPLY_KB)
         end
         local txt, kb = build_main_menu_view()
         send_tg_text(chat_id, txt, kb)
