@@ -572,10 +572,29 @@ local function is_reject_text(text)
         or (text:find("^ПРО%s*||") ~= nil)
 end
 
+local MAX_AD_CHARS = 80
+
 local function utf8_len(s)
     if type(s) ~= "string" then return 0 end
     local _, count = s:gsub("[^\128-\191]", "")
     return count
+end
+
+local function utf8_sub(s, max_chars)
+    if type(s) ~= "string" or max_chars <= 0 then return "" end
+    local count = 0
+    local byte_end = #s
+    for i = 1, #s do
+        local b = s:byte(i)
+        if b < 128 or b >= 192 then
+            count = count + 1
+            if count > max_chars then
+                byte_end = i - 1
+                break
+            end
+        end
+    end
+    return (s:sub(1, byte_end):gsub("%s+$", ""))
 end
 
 local function sanitize_ai_response(res_text)
@@ -599,11 +618,15 @@ local function sanitize_ai_response(res_text)
     first_line = first_line:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
 
     local lower = first_line:lower()
-    if first_line == "" or utf8_len(first_line) > 220
+    if first_line == "" or utf8_len(first_line) > 240
        or lower:find("я не могу") or lower:find("извините")
        or lower:find("к сожалению")
        or lower:find("как ии") or lower:find("уточните, что") then
         return "Отказ ПРО"
+    end
+
+    if utf8_len(first_line) > MAX_AD_CHARS then
+        first_line = utf8_sub(first_line, MAX_AD_CHARS)
     end
 
     return first_line
@@ -867,6 +890,9 @@ local function publish_or_reject_ad(force_reject_reason)
     local text = force_reject_reason or ffi.string(ad_input_buf)
     if text == "" then text = state.ad_ai_text end
     if text == "" then text = "Отказ ПРО" end
+    if utf8_len(text) > MAX_AD_CHARS then
+        text = utf8_sub(text, MAX_AD_CHARS)
+    end
 
     local is_sim = (state.dialog_id == 9999)
     local is_reject = (force_reject_reason ~= nil) or is_reject_text(text)
