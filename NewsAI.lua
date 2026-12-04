@@ -1379,6 +1379,20 @@ function sampev.onServerMessage(color, text)
                     my_nick = my_nick,
                     my_id = my_id
                 })
+            elseif not is_adm and not is_chk and not no_ts_low:find("^%[") and not no_ts_low:find("отредактировал") then
+                local is_local_chat =
+                    no_ts:find("^[A-Za-z0-9_]+%[%d+%]%s+говорит:") or
+                    no_ts:find("^[A-Za-z0-9_]+%[%d+%]:%s+") or
+                    no_ts:find("^[A-Za-z0-9_]+%[%d+%]%s+кричит:") or
+                    no_ts:find("^[A-Za-z0-9_]+%[%d+%]%s+шепчет:") or
+                    no_ts:find("^%(%(%s*[A-Za-z0-9_]+%[%d+%]") or
+                    no_ts:find("^%*%s+[A-Za-z0-9_]+")
+                if is_local_chat then
+                    local is_self = (my_nick ~= "") and (no_ts_low:find("^%(?%(?%*?%s*" .. utf8_lower(my_nick):gsub("%-", "%%-")) ~= nil)
+                    if not is_self then
+                        plugins.emit("nearby_chat", { text = utf_text, my_nick = my_nick })
+                    end
+                end
             end
         end
     end
@@ -3128,18 +3142,86 @@ local function mask_secret(s)
     return s:sub(1, 4) .. "..." .. s:sub(-4)
 end
 
-local function list_dir_files(dir)
-    local out = {}
-    if not doesDirectoryExist(dir) or type(findFirstFile) ~= "function" then return out end
-    local h, fn = findFirstFile(dir .. "\\*.*")
-    while h and fn do
-        local low = fn:lower()
-        if low:find("%.png$") or low:find("%.jpg$") or low:find("%.jpeg$") or low:find("%.bmp$") then
-            out[fn] = true
+local win_find_ready = false
+local function ensure_win_find()
+    if win_find_ready or not (has_k32 and k32) then return win_find_ready end
+    local ok = pcall(ffi.cdef, [[
+        typedef struct { uint32_t dwLowDateTime; uint32_t dwHighDateTime; } NAI_FILETIME;
+        typedef struct {
+            uint32_t dwFileAttributes;
+            NAI_FILETIME ftCreationTime;
+            NAI_FILETIME ftLastAccessTime;
+            NAI_FILETIME ftLastWriteTime;
+            uint32_t nFileSizeHigh;
+            uint32_t nFileSizeLow;
+            uint32_t dwReserved0;
+            uint32_t dwReserved1;
+            char cFileName[260];
+            char cAlternateFileName[14];
+        } NAI_WIN32_FIND_DATAA;
+        void* __stdcall FindFirstFileA(const char* lpFileName, NAI_WIN32_FIND_DATAA* lpFindFileData);
+        int __stdcall FindNextFileA(void* hFindFile, NAI_WIN32_FIND_DATAA* lpFindFileData);
+        int __stdcall FindClose(void* hFindFile);
+    ]])
+    win_find_ready = ok
+    return win_find_ready
+end
+
+local function scan_screens_dirs()
+    local dirs = {}
+    local seen_d = {}
+    local function add_dir(d)
+        if not d or d == "" then return end
+        local k = d:lower()
+        if not seen_d[k] and doesDirectoryExist(d) then
+            seen_d[k] = true
+            table.insert(dirs, d)
         end
-        fn = findNextFile(h)
     end
-    if h and type(findClose) == "function" then pcall(findClose, h) end
+    if type(getFolderPath) == "function" then
+        local ok_d, d = pcall(getFolderPath, 0x05)
+        if ok_d and type(d) == "string" and d ~= "" then
+            add_dir(d .. "\\GTA San Andreas User Files\\SAMP\\screens")
+        end
+    end
+    local up = os.getenv("USERPROFILE") or ""
+    if up ~= "" then
+        add_dir(up .. "\\Documents\\GTA San Andreas User Files\\SAMP\\screens")
+        add_dir(up .. "\\OneDrive\\Documents\\GTA San Andreas User Files\\SAMP\\screens")
+    end
+    local wd = getWorkingDirectory()
+    add_dir(wd .. "\\..\\SAMP\\screens")
+    add_dir(wd .. "\\screens")
+    return dirs
+end
+
+local function list_dir_files_meta(dirs)
+    local out = {}
+    local use_w32 = ensure_win_find()
+    for _, dir in ipairs(dirs) do
+        if use_w32 then
+            local fdata = ffi.new("NAI_WIN32_FIND_DATAA")
+            local h = k32.FindFirstFileA(dir .. "\\*", fdata)
+            if h ~= nil and ffi.cast("intptr_t", h) ~= -1 then
+                repeat
+                    local fn = ffi.string(fdata.cFileName)
+                    local low = fn:lower()
+                    if low:find("%.png$") or low:find("%.jpg$") or low:find("%.jpeg$") or low:find("%.bmp$") then
+                        local mt = tonumber(fdata.ftLastWriteTime.dwHighDateTime) * 4294967296.0 + tonumber(fdata.ftLastWriteTime.dwLowDateTime)
+                        out[dir .. "\\" .. fn] = mt
+                    end
+                until k32.FindNextFileA(h, fdata) == 0
+                k32.FindClose(h)
+            end
+        elseif type(findFirstFile) == "function" then
+            local h, fn = findFirstFile(dir .. "\\*.png")
+            while h and fn do
+                out[dir .. "\\" .. fn] = 1
+                fn = findNextFile(h)
+            end
+            if h and type(findClose) == "function" then pcall(findClose, h) end
+        end
+    end
     return out
 end
 
@@ -3256,39 +3338,32 @@ local function build_plugin_bridge()
                 if cb then cb(false, "Скриншот F8 поддерживается только на ПК") end
                 return
             end
-            local docs = nil
-            if type(getFolderPath) == "function" then
-                local ok_d, d = pcall(getFolderPath, 0x05)
-                if ok_d and type(d) == "string" and d ~= "" then docs = d end
-            end
-            if not docs or docs == "" then
-                local up = os.getenv("USERPROFILE") or ""
-                if up ~= "" then docs = up .. "\\Documents" end
-            end
-            local sdir = docs and (docs .. "\\GTA San Andreas User Files\\SAMP\\screens") or ""
-            if sdir == "" or not doesDirectoryExist(sdir) then
+            local dirs = scan_screens_dirs()
+            if #dirs == 0 then
                 if cb then cb(false, "Не найдена папка SAMP\\screens") end
                 return
             end
-            local before = list_dir_files(sdir)
+            local before = list_dir_files_meta(dirs)
             lua_thread.create(function()
                 pcall(setVirtualKeyDown, 0x77, true)
                 wait(80)
                 pcall(setVirtualKeyDown, 0x77, false)
                 local found_path = nil
-                for _ = 1, 25 do
-                    wait(120)
-                    local now_files = list_dir_files(sdir)
-                    for fn, _ in pairs(now_files) do
-                        if not before[fn] then
-                            found_path = sdir .. "\\" .. fn
-                            break
+                local best_mt = -1
+                for _ = 1, 36 do
+                    wait(125)
+                    local now_files = list_dir_files_meta(dirs)
+                    for full_path, mt in pairs(now_files) do
+                        local old_mt = before[full_path]
+                        if (not old_mt or mt > old_mt) and mt >= best_mt then
+                            best_mt = mt
+                            found_path = full_path
                         end
                     end
                     if found_path then break end
                 end
                 if found_path then
-                    wait(180)
+                    wait(220)
                     if cb then cb(true, found_path) end
                 else
                     if cb then cb(false, "SA-MP не сохранил скриншот после нажатия F8") end

@@ -973,13 +973,13 @@ function M.smooth_scroll(id, step_px)
     local st = scroll_anim[id]
 
     if not st or (st.last_seen and (now - st.last_seen) > 0.35) then
-        st = { cur = cur_y, target = cur_y, last_applied = nil, last_seen = now }
+        st = { cur = cur_y, target = cur_y, last_applied = cur_y, last_seen = now }
         scroll_anim[id] = st
     else
         st.last_seen = now
-        if st.last_applied ~= nil then
+        if imgui.IsMouseDown(0) and st.last_applied ~= nil then
             local expected = math.max(0.0, math.min(max_y, st.last_applied))
-            if math.abs(cur_y - expected) > 2.5 then
+            if math.abs(cur_y - expected) > 4.0 then
                 st.cur = cur_y
                 st.target = cur_y
             end
@@ -989,14 +989,14 @@ function M.smooth_scroll(id, step_px)
     if max_y > 0.5 then
         local hov_flags = (imgui.HoveredFlags and imgui.HoveredFlags.ChildWindows) or 1
         if imgui.IsWindowHovered(hov_flags) and math.abs(io.MouseWheel) > 0.001 then
-            st.target = math.max(0.0, math.min(max_y, st.target - io.MouseWheel * (step_px or 72.0)))
+            st.target = math.max(0.0, math.min(max_y, st.target - io.MouseWheel * (step_px or 88.0)))
         end
     else
         st.target = 0.0
     end
 
     st.target = math.max(0.0, math.min(max_y, st.target))
-    st.cur = M.damp(st.cur, st.target, 16.0, dt)
+    st.cur = M.damp(st.cur, st.target, 14.0, dt)
     if math.abs(st.cur - st.target) < 0.25 then
         st.cur = st.target
     end

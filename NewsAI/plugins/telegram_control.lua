@@ -33,6 +33,7 @@ local DEFAULT_TEMPLATES = {
     admin_msg = "🛡 Сообщение от администратора:\n{text}",
     admin_check = "⚠️ ПОДОЗРЕНИЕ НА ПРОВЕРКУ ({reason})!\n{text}",
     mention = "💬 Упоминание в чате ({matched}):\n{text}",
+    nearby_chat = "🗣 Чат рядом с игроком:\n{text}",
     error = "❌ Ошибка бота (код {code}):\n{error}",
     anti_admin = "🚨 СРАБОТАЛ АНТИ-АДМИН ({mode})!\nИсточник: {source}\n{text}",
     crash = "💥 Скрипт экстренно завершил работу (возможен вылет/краш)!",
@@ -44,6 +45,7 @@ local TEMPLATE_ITEMS = {
     { key = "admin_msg",   cfg_key = "notify_admin_msg",   label = "Сообщение от администратора", vars = "{text}, {source}" },
     { key = "admin_check", cfg_key = "notify_admin_check", label = "Подозрение на проверку",      vars = "{reason}, {text}, {source}" },
     { key = "mention",     cfg_key = "notify_mention",     label = "Упоминание в чате (@id/@ник)",vars = "{matched}, {text}, {nick}, {id}" },
+    { key = "nearby_chat", cfg_key = "notify_nearby_chat", label = "Сообщения рядом в чате",      vars = "{text}, {nick}" },
     { key = "error",       cfg_key = "notify_error",       label = "Ошибки бота и таймауты",      vars = "{code}, {error}, {model}" },
     { key = "anti_admin",  cfg_key = "notify_anti_admin",  label = "Срабатывание Анти-Админ",     vars = "{mode}, {source}, {text}" },
     { key = "crash",       cfg_key = "notify_crash",       label = "Вылет / завершение скрипта",  vars = "{nick}, {server}" },
@@ -64,6 +66,7 @@ local function default_cfg()
         notify_admin_msg = true,
         notify_admin_check = true,
         notify_mention = true,
+        notify_nearby_chat = true,
         notify_error = true,
         notify_anti_admin = true,
         notify_crash = true,
@@ -147,6 +150,14 @@ local function render_template(tpl, vars)
     end)
     return s
 end
+
+local BOTTOM_REPLY_KB = {
+    keyboard = {
+        { { text = "🏠 Меню" }, { text = "📊 Статистика" } }
+    },
+    resize_keyboard = true,
+    is_persistent = true
+}
 
 local function send_tg_text(chat_id, text, reply_markup, on_done)
     if not chat_id or tostring(chat_id) == "" then return end
@@ -429,14 +440,16 @@ local function handle_text_message(msg)
             cfg.owner_label = uname
             save_cfg()
             ctx.toast("Telegram Control", "Владелец привязан: " .. uname, { kind = "success", duration = 5.0 })
+            send_tg_text(chat_id, "✅ Бот успешно привязан к вашему аккаунту!", BOTTOM_REPLY_KB)
             local mtxt, mkb = build_main_menu_view()
-            send_tg_text(chat_id, "✅ Бот успешно привязан к вашему аккаунту!\n\n" .. mtxt, mkb)
+            send_tg_text(chat_id, mtxt, mkb)
             return
         elseif chat_id ~= tostring(cfg.owner_chat_id) then
             send_tg_text(chat_id, "⛔ Бот уже привязан к другому владельцу.")
             return
         else
             state.await_input = nil
+            send_tg_text(chat_id, "⌨️ Панель быстрого доступа активна.", BOTTOM_REPLY_KB)
             local mtxt, mkb = build_main_menu_view()
             send_tg_text(chat_id, mtxt, mkb)
             return
@@ -485,10 +498,10 @@ local function handle_text_message(msg)
     end
 
     local cmd = text:lower():match("^(/[%w_]+)") or text:lower()
-    if cmd == "/menu" or cmd == "/status" then
+    if cmd == "/menu" or cmd == "/status" or text == "🏠 Меню" or cmd == "меню" then
         local txt, kb = build_main_menu_view()
         send_tg_text(chat_id, txt, kb)
-    elseif cmd == "/stats" then
+    elseif cmd == "/stats" or text == "📊 Статистика" or cmd == "статистика" then
         local txt, kb = build_stats_view(0)
         send_tg_text(chat_id, txt, kb)
     elseif cmd == "/pause" and cfg.allow_pause then
@@ -665,6 +678,11 @@ function M.on_event(ev, data)
             text = data.text or "",
             nick = bs.my_nick or "",
             id = bs.my_id or ""
+        })
+    elseif ev == "nearby_chat" then
+        send_notification("nearby_chat", {
+            text = data.text or "",
+            nick = bs.my_nick or ""
         })
     elseif ev == "ai_error" then
         send_notification("error", {

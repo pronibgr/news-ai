@@ -699,11 +699,18 @@ function M.render(ar, ag, ab)
         local mod = rec.mod or {}
         local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
 
-        imgui.BeginChild("##PluginHeaderBar", imgui.ImVec2(-1, 44), true, no_sb)
+        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(12, 8))
+        imgui.BeginChild("##PluginHeaderBar", imgui.ImVec2(-1, 46), true, no_sb)
         local hw = imgui.GetContentRegionAvail().x
-        if ui.back_button("plg_back_btn", 98, 28, u8"Назад") then
+        local start_x = imgui.GetCursorPosX()
+        local start_y = imgui.GetCursorPosY()
+        local row_h = 30.0
+        local lh = imgui.GetTextLineHeight()
+
+        if ui.back_button("plg_back_btn", 98, row_h, u8"Назад") then
             M.opened_id = nil
             imgui.EndChild()
+            imgui.PopStyleVar()
             return
         end
 
@@ -711,22 +718,25 @@ function M.render(ar, ag, ab)
         local p_ic = imgui.GetCursorScreenPos()
         local hdl = imgui.GetWindowDrawList()
         local tex = get_icon_texture(rec.id, mod.icon_url)
-        ui.draw_plugin_icon(hdl, p_ic, imgui.ImVec2(p_ic.x + 28, p_ic.y + 28), mod.icon_kind or "plugins", { tex = tex })
-        imgui.Dummy(imgui.ImVec2(28, 28))
+        ui.draw_plugin_icon(hdl, p_ic, imgui.ImVec2(p_ic.x + row_h, p_ic.y + row_h), mod.icon_kind or "plugins", { tex = tex })
+        imgui.Dummy(imgui.ImVec2(row_h, row_h))
 
         imgui.SameLine(0, 10)
-        imgui.AlignTextToFramePadding()
+        imgui.SetCursorPosY(start_y + (row_h - lh) * 0.5)
         imgui.TextUnformatted(u8(mod.name or rec.id))
         if mod.version then
-            imgui.SameLine()
+            imgui.SameLine(0, 8)
+            imgui.SetCursorPosY(start_y + (row_h - lh) * 0.5)
             imgui.TextDisabled("%s", "v" .. tostring(mod.version))
         end
 
-        imgui.SameLine(math.max(200.0, hw - 26.0))
-        if ui.icon_refresh_btn("plg_hdr_rel", 28, { tooltip = u8"Перезагрузить плагин" }) then
+        imgui.SameLine()
+        imgui.SetCursorPos(imgui.ImVec2(start_x + math.max(200.0, hw - row_h), start_y))
+        if ui.icon_refresh_btn("plg_hdr_rel", row_h, { tooltip = u8"Перезагрузить плагин" }) then
             M.reload_plugin(rec.id)
         end
         imgui.EndChild()
+        imgui.PopStyleVar()
         imgui.Spacing()
 
         local body_flags = imgui.WindowFlags.NoScrollWithMouse
@@ -753,24 +763,33 @@ function M.render(ar, ag, ab)
     end
 
     local no_sb = imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse
-    imgui.BeginChild("##PluginsTop", imgui.ImVec2(-1, 48), true, no_sb)
+    imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(12, 8))
+    imgui.BeginChild("##PluginsTop", imgui.ImVec2(-1, 46), true, no_sb)
     local tw = imgui.GetContentRegionAvail().x
-    imgui.AlignTextToFramePadding()
+    local tx0 = imgui.GetCursorPosX()
+    local ty0 = imgui.GetCursorPosY()
+    local lh_top = imgui.GetTextLineHeight()
+    local top_h = 30.0
+    imgui.SetCursorPosY(ty0 + (top_h - lh_top) * 0.5)
     imgui.TextUnformatted(u8"Магазин и менеджер плагинов")
-    imgui.SameLine()
+    imgui.SameLine(0, 6)
+    imgui.SetCursorPosY(ty0 + (top_h - lh_top) * 0.5)
     imgui.TextDisabled("(%d)", #M.order)
 
-    imgui.SameLine(math.max(240.0, tw - 178.0))
-    if ui.button("plg_rescan", imgui.ImVec2(142, 30), M.catalog_loading and u8"Обновление..." or u8"Обновить список") then
+    imgui.SameLine()
+    imgui.SetCursorPos(imgui.ImVec2(tx0 + math.max(240.0, tw - 178.0), ty0))
+    if ui.button("plg_rescan", imgui.ImVec2(142, top_h), M.catalog_loading and u8"Обновление..." or u8"Обновить список") then
         M.scan_and_load()
         M.fetch_catalog(false)
     end
     imgui.SameLine(0, 6)
-    if ui.icon_refresh_btn("plg_top_rel", 30, { tooltip = u8"Пересканировать папку плагинов" }) then
+    imgui.SetCursorPosY(ty0)
+    if ui.icon_refresh_btn("plg_top_rel", top_h, { tooltip = u8"Пересканировать папку плагинов" }) then
         M.scan_and_load()
         ui.push_toast(u8"Плагины", u8"Папка плагинов пересканирована.", { kind = "info", duration = 2.5 })
     end
     imgui.EndChild()
+    imgui.PopStyleVar()
     imgui.Spacing()
 
     local list_flags = imgui.WindowFlags.NoScrollWithMouse
